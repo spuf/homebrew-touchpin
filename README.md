@@ -1,6 +1,6 @@
 # TouchPIN
 
-Menu-bar app: when Safari asks for your YubiKey PIN, a Touch ID prompt appears automatically; after your fingerprint the PIN is typed for you (plus Return). **⌃⌥P** does the same manually.
+Menu-bar app: when Safari asks for your YubiKey PIN, a Touch ID prompt appears automatically; after your fingerprint the PIN is filled in for you (plus Return). The menu item *Type PIN into Focused Field* does the same manually.
 
 ## Build & run
 
@@ -13,7 +13,7 @@ Requires macOS 13+, a Mac with Touch ID, and Xcode or the Command Line Tools (`x
 First launch:
 1. Store your PIN (twice).
 2. macOS asks for **Accessibility** access. Turn on TouchPIN in
-   System Settings → Privacy & Security → Accessibility. This is needed to type keystrokes.
+   System Settings → Privacy & Security → Accessibility. This is needed to read the focused field and fill in the PIN.
 
 Or in Xcode: `open TouchPIN.xcodeproj`, then Run (⌘R). Signing is "Sign to Run Locally"; pick your team in Signing & Capabilities to keep the Accessibility permission across rebuilds.
 
@@ -24,19 +24,43 @@ Safari shows the PIN sheet → **Touch ID prompt appears by itself** → finger 
 Auto-detect watches the focused field (4×/s, via Accessibility) and fires only for these two prompts:
 
 1. **Safari's security-key sheet.** A password field in a Safari sheet (not in the web page) whose
-   dialog says “Enter the PIN to unlock your security key”.
-2. **ssh-askpass.** A password field in an `/usr/bin/osascript` window whose text starts with
+   dialog has a text starting with “Enter the PIN to unlock your security key”. The process must be
+   Apple-signed Safari (checked by code signature, not just bundle ID).
+2. **ssh-askpass.** A password field in a window of Apple-signed `/usr/bin/osascript` whose text starts with
    “Enter PIN for …-SK key” or “Enter PIN and confirm user presence for …-SK key” (OpenSSH FIDO keys).
+   osascript must be running a script named `ssh-askpass` and must have been started by
+   `ssh`, `ssh-add`, `ssh-agent`, `ssh-keygen` or `ssh-sk-helper`.
 
-The texts are matched in English. Each field fires once; if you cancel Touch ID, use **⌃⌥P** to try
-again (⌃⌥P types into whatever is focused). After Touch ID it types only if focus is back on that same field.
+In both cases the dialog must contain exactly one text field. The texts are matched in English.
+Each field fires once; if you cancel Touch ID, use *Type PIN into Focused Field* to try again.
+
+The PIN is only ever put into that one field: after Touch ID it waits for focus to return to it,
+and stops (with a beep) as soon as focus moves elsewhere.
 
 If auto-detect doesn't fire: menu → *Inspect Focused Field in 3 s*, click into the PIN field,
 and look at the report (also copied to the clipboard). It shows only the field: app, role, whether
 it is a secure field outside a web page, the matched prompt sentence, and which rule passes.
 
-The menu-bar icon also has *Type PIN*, *Auto-detect PIN Prompt*, *Change/Remove PIN*,
+*Copy PIN* asks for Touch ID, then puts the PIN on the clipboard for 30 seconds. It is marked as
+concealed/transient so clipboard managers that honor those markers don't record it, and it is cleared
+after 30 s unless you copied something else in the meantime. Anything that can read the clipboard can
+read it during that time.
+
+The menu-bar icon also has *Type PIN into Focused Field*, *Copy PIN*, *Auto-detect PIN Prompt*, *Change/Remove PIN*,
 *Press Return after PIN*, *Launch at Login*.
+
+*Type PIN into Focused Field* works on the field that has focus in the frontmost app. There is no global hotkey.
+
+- If it is one of the two prompts auto-detect recognizes, the PIN is filled exactly as auto-detect does
+  (plus Return, if *Press Return after PIN* is on).
+- Any other field: it asks you to confirm first, then types the PIN as keystrokes, one character at a
+  time, and **never presses Return** (even if *Press Return after PIN* is on). Typing stops as soon as
+  focus leaves the field.
+
+For recognized prompts the PIN is filled only by setting the field's value through Accessibility, so it
+never goes through the system-wide keyboard event stream. If such a field doesn't accept that, nothing is
+filled and an alert says so. (Only the optional Return is sent as a keystroke.) Keystrokes are used only
+for fields you confirmed by hand.
 
 ## How the PIN is protected
 
@@ -44,8 +68,11 @@ The menu-bar icon also has *Type PIN*, *Auto-detect PIN Prompt*, *Change/Remove 
   It can only be used after a successful Touch ID check, and adding/removing a fingerprint destroys it
   (then you just set the PIN again).
 - The PIN is encrypted with ECDH → HKDF-SHA256 → AES-GCM against that key and stored in
-  `~/Library/Application Support/TouchPIN/pin.json` (mode 600). That file is useless on another Mac
-  or without your fingerprint.
+  `~/Library/Application Support/TouchPIN/pin.json` (mode 600, folder 700, written atomically;
+  a symlinked or foreign-owned file is refused). That file is useless on another Mac or without your fingerprint.
+- The decrypted PIN is held as bytes and wiped from memory right after it is filled in.
+- The app is signed with the hardened runtime, so other processes can't attach a debugger or
+  inject code to read the PIN.
 - No passwords fallback: if Touch ID fails/cancels, nothing is typed.
 
 Your YubiKey still needs a physical touch, so the login stays two-factor (key + fingerprint).
@@ -54,5 +81,4 @@ Your YubiKey still needs a physical touch, so the login stays two-factor (key + 
 
 - Ad-hoc signed builds change identity on every rebuild, so macOS forgets the Accessibility permission.
   Remove and re-add TouchPIN in that list, or build with `SIGN_ID=...` (see `build.sh`).
-- The PIN goes to whatever has keyboard focus. Press the hotkey only when the PIN field is focused.
 - Uninstall: quit, delete `/Applications/TouchPIN.app` and `~/Library/Application Support/TouchPIN`.
