@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Security
 
 // MARK: - Small Accessibility helpers
 
@@ -45,7 +46,7 @@ enum AX {
 ///   1. Safari's "Use Security Key" sheet ("Enter the PIN to unlock your security key.")
 ///   2. OpenSSH's FIDO PIN prompt shown by ssh-askpass through osascript
 ///      ("Enter PIN [and confirm user presence] for ED25519-SK key …")
-/// Anything else, including web-page fields, is ignored. ⌃⌥P still types into whatever is focused.
+/// Anything else, including web-page fields and lookalike apps, is ignored.
 final class PromptWatcher {
     struct Match {
         let element: AXUIElement
@@ -60,9 +61,16 @@ final class PromptWatcher {
 
     static let safariBundleID = "com.apple.Safari"
     static let osascriptPath = "/usr/bin/osascript"
-    static let safariPrompt = "Enter the PIN to unlock your security key"
+    /// Must start a label (not appear inside one), so server-supplied text can't embed it.
+    static let safariPrompt = #"^\s*Enter the PIN to unlock your security key\b"#
     /// OpenSSH (sk-usbhid / ssh-sk-client) wording, for ECDSA-SK and ED25519-SK keys.
     static let sshPrompt = #"^Enter PIN (and confirm user presence )?for (ECDSA|ED25519)-SK key "#
+
+    /// Code-signing requirements: a bundle ID alone can be claimed by any app.
+    static let safariRequirement = #"identifier "com.apple.Safari" and anchor apple"#
+    static let osascriptRequirement = #"identifier "com.apple.osascript" and anchor apple"#
+    /// OpenSSH programs that run SSH_ASKPASS for a FIDO PIN.
+    static let sshParents: Set<String> = ["ssh", "ssh-add", "ssh-agent", "ssh-keygen", "ssh-sk-helper"]
 
     struct Inspection {
         let role: String?
@@ -76,6 +84,13 @@ final class PromptWatcher {
         let fieldLabels: [String]
         /// Field labels plus the dialog's texts; searched for the two known prompts.
         let texts: [String]
+        /// Text input fields in the dialog (a PIN prompt has exactly one).
+        let textFieldCount: Int
+        /// Whether the process passed the Apple code-signing check for its rule (nil = not checked).
+        let signatureOK: Bool?
+        /// For osascript: the script it runs and the process that started it.
+        let scriptPath: String?
+        let parentPath: String?
 
         var isSecure: Bool {
             subrole == kAXSecureTextFieldSubrole || role == "AXSecureTextField"
@@ -85,7 +100,7 @@ final class PromptWatcher {
             bundleID == PromptWatcher.safariBundleID && containerRole == kAXSheetRole
         }
         var safariText: String? {
-            texts.first { $0.range(of: PromptWatcher.safariPrompt, options: .caseInsensitive) != nil }
+            texts.first { $0.range(of: PromptWatcher.safariPrompt, options: [.regularExpression, .caseInsensitive]) != nil }
         }
         var hasSafariText: Bool { safariText != nil }
         var isOsascriptWindow: Bool {
@@ -95,12 +110,18 @@ final class PromptWatcher {
             texts.first { $0.range(of: PromptWatcher.sshPrompt, options: .regularExpression) != nil }
         }
         var hasSSHText: Bool { sshText != nil }
+        /// osascript runs a script named ssh-askpass, started by an OpenSSH program.
+        var isFromSSH: Bool {
+            guard let scriptPath, let parentPath else { return false }
+            return (scriptPath as NSString).lastPathComponent == "ssh-askpass"
+                && PromptWatcher.sshParents.contains((parentPath as NSString).lastPathComponent)
+        }
 
         /// Web-page fields are never matched, so the PIN can't be typed into a website.
         var rule: Rule? {
-            guard isSecure, !inWebContent else { return nil }
+            guard isSecure, !inWebContent, textFieldCount == 1, signatureOK == true else { return nil }
             if isSafariSheet && hasSafariText { return .safariSecurityKey }
-            if isOsascriptWindow && hasSSHText { return .sshAskpass }
+            if isOsascriptWindow && hasSSHText && isFromSSH { return .sshAskpass }
             return nil
         }
         var isPinPrompt: Bool { rule != nil }
@@ -115,10 +136,12 @@ final class PromptWatcher {
             Executable: \(executablePath ?? "?")
             Field: \(role ?? "?") / \(subrole ?? "-"), label \(labels)
             Secure field: \(yn(isSecure))
-            In: \(containerRole ?? "?"), web page \(yn(inWebContent))
+            In: \(containerRole ?? "?"), web page \(yn(inWebContent)), text fields \(textFieldCount)
+            Apple signature: \(signatureOK.map(yn) ?? "not checked")
             Prompt text: \(prompt)
             Safari rule: Safari sheet \(yn(isSafariSheet)), text \(yn(hasSafariText))
-            ssh rule: osascript window \(yn(isOsascriptWindow)), text \(yn(hasSSHText))
+            ssh rule: osascript window \(yn(isOsascriptWindow)), text \(yn(hasSSHText)), \
+            script \(scriptPath ?? "-"), started by \(parentPath ?? "-") → \(yn(isFromSSH))
             → Auto-detect would trigger: \(rule.map { "YES — \($0.rawValue)" } ?? "no")
             """
         }
@@ -187,6 +210,7 @@ final class PromptWatcher {
 
         let fieldLabels = AX.labels(el)
         var texts = fieldLabels
+        var textFieldCount = 0
         if let container {
             texts += AX.labels(container)
             // Breadth-first over the dialog, skipping any embedded web page content.
@@ -195,22 +219,86 @@ final class PromptWatcher {
             while !queue.isEmpty && visited < 400 {
                 let node = queue.removeFirst()
                 visited += 1
-                if AX.string(node, kAXRoleAttribute) == "AXWebArea" { continue }
+                let role = AX.string(node, kAXRoleAttribute)
+                if role == "AXWebArea" { continue }
+                if role == kAXTextFieldRole || role == "AXSecureTextField" || role == kAXTextAreaRole {
+                    textFieldCount += 1
+                }
                 texts += AX.labels(node)
                 queue += AX.children(node)
             }
+        }
+
+        let bundleID = app?.bundleIdentifier
+        let exePath = Self.executablePath(pid)
+
+        // Signature and process checks are only worth doing for the two candidate apps.
+        var signatureOK: Bool?
+        var scriptPath: String?
+        var parentPath: String?
+        if bundleID == safariBundleID {
+            signatureOK = satisfies(pid, requirement: safariRequirement)
+        } else if exePath == osascriptPath {
+            signatureOK = satisfies(pid, requirement: osascriptRequirement)
+            // argv: osascript <script> <prompt…>
+            if let args = arguments(pid), args.count >= 2 { scriptPath = args[1] }
+            if let ppid = parentPID(pid) { parentPath = executablePath(ppid) }
         }
 
         return Inspection(
             role: AX.string(el, kAXRoleAttribute),
             subrole: AX.string(el, kAXSubroleAttribute),
             appName: app?.localizedName ?? "pid \(pid)",
-            bundleID: app?.bundleIdentifier,
-            executablePath: Self.executablePath(pid),
+            bundleID: bundleID,
+            executablePath: exePath,
             inWebContent: inWeb,
             containerRole: containerRole,
             fieldLabels: fieldLabels,
-            texts: texts)
+            texts: texts,
+            textFieldCount: textFieldCount,
+            signatureOK: signatureOK,
+            scriptPath: scriptPath,
+            parentPath: parentPath)
+    }
+
+    /// True if the running process `pid` is validly signed and satisfies `requirement`.
+    static func satisfies(_ pid: pid_t, requirement: String) -> Bool {
+        var code: SecCode?
+        let attrs = [kSecGuestAttributePid: NSNumber(value: pid)] as CFDictionary
+        guard SecCodeCopyGuestWithAttributes(nil, attrs, [], &code) == errSecSuccess, let code else { return false }
+        var req: SecRequirement?
+        guard SecRequirementCreateWithString(requirement as CFString, [], &req) == errSecSuccess, let req else {
+            return false
+        }
+        return SecCodeCheckValidity(code, [], req) == errSecSuccess
+    }
+
+    static func parentPID(_ pid: pid_t) -> pid_t? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return pid_t(info.pbi_ppid)
+    }
+
+    /// Command-line arguments of a process (same user only), via KERN_PROCARGS2.
+    static func arguments(_ pid: pid_t) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        var buf = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        let argc = Int(buf.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) })
+        var i = MemoryLayout<Int32>.size
+        while i < size && buf[i] != 0 { i += 1 }   // executable path
+        while i < size && buf[i] == 0 { i += 1 }   // padding
+        var args: [String] = []
+        while args.count < argc && i < size {
+            let start = i
+            while i < size && buf[i] != 0 { i += 1 }
+            args.append(String(decoding: buf[start..<i], as: UTF8.self))
+            i += 1
+        }
+        return args
     }
 
     /// Real executable path of a process (works for tools without a bundle, like osascript).

@@ -29,10 +29,15 @@ Auto-detect watches the focused field (4×/s, via Accessibility) and fires only 
 2. **ssh-askpass.** A password field in a window of Apple-signed `/usr/bin/osascript` whose text starts with
    “Enter PIN for …-SK key” or “Enter PIN and confirm user presence for …-SK key” (OpenSSH FIDO keys).
    osascript must be running a script named `ssh-askpass` and must have been started by
-   `ssh`, `ssh-add`, `ssh-agent`, `ssh-keygen` or `ssh-sk-helper`.
+   `ssh`, `ssh-add`, `ssh-agent`, `ssh-keygen` or `ssh-sk-helper` installed in `/usr/bin` or `/usr/libexec`,
+   Homebrew (`/opt/homebrew` or `/usr/local`, including its `Cellar/openssh`) or MacPorts (`/opt/local`).
+   A program with one of those names anywhere else is not accepted.
 
 In both cases the dialog must contain exactly one text field. The texts are matched in English.
 Each field fires once; if you cancel Touch ID, use *Type PIN into Focused Field* to try again.
+If the same ssh command (or Safari) asks for the PIN again within 60 s of a fill (usually because the
+stored PIN was rejected), TouchPIN asks before filling it again, since every wrong try counts toward
+the key's PIN lockout.
 
 The PIN is only ever put into that one field: after Touch ID it waits for focus to return to it,
 and stops (with a beep) as soon as focus moves elsewhere.
