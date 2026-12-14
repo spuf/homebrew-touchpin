@@ -21,13 +21,19 @@ Or in Xcode: `open TouchPIN.xcodeproj`, then Run (⌘R). Signing is "Sign to Run
 
 Safari shows the PIN sheet → **Touch ID prompt appears by itself** → finger → PIN typed → touch the YubiKey.
 
-Auto-detect watches the focused field (4×/s, via Accessibility). It fires when the field is a
-password-style field **outside any web page** and its dialog mentions “PIN”. Each field fires once;
-if you cancel Touch ID, use **⌃⌥P** to try again. After Touch ID it types only if focus is
-back on that same field.
+Auto-detect watches the focused field (4×/s, via Accessibility) and fires only for these two prompts:
+
+1. **Safari's security-key sheet.** A password field in a Safari sheet (not in the web page) whose
+   dialog says “Enter the PIN to unlock your security key”.
+2. **ssh-askpass.** A password field in an `/usr/bin/osascript` window whose text starts with
+   “Enter PIN for …-SK key” or “Enter PIN and confirm user presence for …-SK key” (OpenSSH FIDO keys).
+
+The texts are matched in English. Each field fires once; if you cancel Touch ID, use **⌃⌥P** to try
+again (⌃⌥P types into whatever is focused). After Touch ID it types only if focus is back on that same field.
 
 If auto-detect doesn't fire: menu → *Inspect Focused Field in 3 s*, click into the PIN field,
-and look at the report (also copied to the clipboard).
+and look at the report (also copied to the clipboard). It shows only the field: app, role, whether
+it is a secure field outside a web page, the matched prompt sentence, and which rule passes.
 
 The menu-bar icon also has *Type PIN*, *Auto-detect PIN Prompt*, *Change/Remove PIN*,
 *Press Return after PIN*, *Launch at Login*.
