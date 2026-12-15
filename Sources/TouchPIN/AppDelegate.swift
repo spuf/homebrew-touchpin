@@ -7,7 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let watcher = PromptWatcher()
     /// A Touch ID request is in progress. Auto-detect is paused meanwhile.
     private var busy = false {
-        didSet { watcher.isPaused = busy }
+        didSet { watcher.isPaused = busy; updateStatusIcon() }
     }
     /// Which prompt source (see `PromptWatcher.Match.source`) a PIN was last filled for, and when.
     private var lastFill: (source: pid_t, at: Date)?
@@ -26,9 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "key.viewfinder",
-                                           accessibilityDescription: "TouchPIN")
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        updateStatusIcon()
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
@@ -42,52 +41,103 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: Status icon
+
+    /// Template images from Resources/ (made by scripts/make-icons.swift), loaded once.
+    private static let iconIdle = statusImage("MenuBarIcon")
+    private static let iconBusy = statusImage("MenuBarIconBusy")
+
+    private static func statusImage(_ name: String) -> NSImage? {
+        // Bundled images are 18 pt tall and only as wide as the glyph, so the item hugs it.
+        let image = Bundle.main.image(forResource: name)
+            ?? NSImage(systemSymbolName: "touchid", accessibilityDescription: nil)   // e.g. `swift run`, no bundle
+        image?.isTemplate = true
+        return image
+    }
+
+    private enum Status { case busy, noPIN, autoOff, ready }
+
+    private var status: Status {
+        busy ? .busy : !PinVault.isSet ? .noPIN : !autoDetect ? .autoOff : .ready
+    }
+
+    private var statusText: String {
+        switch status {
+        case .busy: "Waiting for Touch ID…"
+        case .noPIN: "No PIN stored"
+        case .autoOff: "Auto-detect off"
+        case .ready: "Ready"
+        }
+    }
+
+    /// Busy: key head filled. Auto-detect off or no PIN stored: dimmed.
+    private func updateStatusIcon() {
+        guard let button = statusItem?.button else { return }
+        button.image = busy ? Self.iconBusy : Self.iconIdle
+        button.appearsDisabled = status == .noPIN || status == .autoOff
+        let tip = status == .ready ? "TouchPIN" : "TouchPIN — \(statusText)"
+        button.toolTip = tip
+        button.image?.accessibilityDescription = tip
+    }
+
     // MARK: Menu (rebuilt each time it opens so state is current)
 
+    /// Always the same rows; state only changes titles, checkmarks and which rows are enabled.
     func menuNeedsUpdate(_ menu: NSMenu) {
+        updateStatusIcon()
         menu.removeAllItems()
         let set = PinVault.isSet
         let usable = set && !busy   // greyed out while a Touch ID request is in progress
 
-        let type = NSMenuItem(title: "Type PIN into Focused Field", action: usable ? #selector(typePIN) : nil,
-                              keyEquivalent: "")
-        type.target = self
-        menu.addItem(type)
-
-        let copy = NSMenuItem(title: "Copy PIN", action: usable ? #selector(copyPIN) : nil, keyEquivalent: "")
-        copy.target = self
-        menu.addItem(copy)
-
-        let auto = item("Auto-detect PIN Prompt", #selector(toggleAutoDetect))
-        auto.state = autoDetect ? .on : .off
-        menu.addItem(auto)
+        menu.addItem(statusRow())
         menu.addItem(.separator())
-
-        menu.addItem(item(set ? "Change PIN…" : "Set PIN…", #selector(setPIN)))
-        if set { menu.addItem(item("Remove PIN", #selector(removePIN))) }
+        menu.addItem(item("Type PIN", #selector(typePIN), symbol: "touchid",
+                          subtitle: "Into the focused field", enabled: usable))
+        menu.addItem(item("Copy PIN", #selector(copyPIN), symbol: "doc.on.doc",
+                          subtitle: "Clipboard, cleared after 30 s", enabled: usable))
+        menu.addItem(item("Auto-detect", #selector(toggleAutoDetect), symbol: "eye",
+                          subtitle: "Safari and ssh PIN prompts", on: autoDetect))
         menu.addItem(.separator())
-
-        let ret = item("Press Return after PIN", #selector(toggleReturn))
-        ret.state = pressReturn ? .on : .off
-        menu.addItem(ret)
-
-        let login = item("Launch at Login", #selector(toggleLogin))
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(login)
-
-        menu.addItem(item("Inspect Focused Field in 3 s", #selector(inspectFocused)))
-
-        if !Typer.isTrusted(prompt: false) {
-            menu.addItem(.separator())
-            menu.addItem(item("⚠︎ Grant Accessibility Permission…", #selector(openAccessibility)))
-        }
+        menu.addItem(item(set ? "Change PIN…" : "Set PIN…", #selector(setPIN), symbol: "key",
+                          subtitle: "Stored in the Secure Enclave"))
+        menu.addItem(item("Remove PIN…", #selector(removePIN), symbol: "trash", enabled: set))
+        menu.addItem(item("Press Return after PIN", #selector(toggleReturn), symbol: "return", on: pressReturn))
+        menu.addItem(item("Launch at Login", #selector(toggleLogin), symbol: "power",
+                          on: SMAppService.mainApp.status == .enabled))
+        menu.addItem(item("Inspect Focused Field in 3 s", #selector(inspectFocused), symbol: "scope",
+                          subtitle: "Diagnose auto-detect"))
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit TouchPIN", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        let quit = item("Quit", #selector(NSApplication.terminate(_:)), symbol: "xmark.circle", key: "q")
+        quit.target = NSApp
+        menu.addItem(quit)
     }
 
-    private func item(_ title: String, _ action: Selector) -> NSMenuItem {
-        let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
+    /// Top row: a colored dot and the current state. Without Accessibility permission it becomes
+    /// a clickable warning that opens System Settings.
+    private func statusRow() -> NSMenuItem {
+        guard Typer.isTrusted(prompt: false) else {
+            return item("Grant Accessibility Permission…", #selector(openAccessibility),
+                        symbol: "exclamationmark.triangle.fill", subtitle: "Needed to fill the PIN")
+        }
+        let color: NSColor = switch status {
+        case .ready: .systemGreen
+        case .busy: .systemOrange
+        case .noPIN, .autoOff: .systemGray
+        }
+        let row = item(statusText, nil, symbol: nil, enabled: false)
+        row.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 8, weight: .regular).applying(.init(paletteColors: [color])))
+        return row
+    }
+
+    /// One menu row. A disabled row gets no action, so the menu greys it out.
+    private func item(_ title: String, _ action: Selector?, symbol: String?, subtitle: String? = nil,
+                      on: Bool? = nil, enabled: Bool = true, key: String = "") -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: enabled ? action : nil, keyEquivalent: key)
         i.target = self
+        i.subtitle = subtitle
+        if let symbol { i.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+        if let on { i.state = on ? .on : .off }
         return i
     }
 
@@ -113,7 +163,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let reason = "type your security key PIN into \(info.appName)"
 
         if info.isPinPrompt {
-            unlockAndType(reason: reason, target: el, app: app, mode: .fill, source: info.source)
+            unlockAndType(reason: reason, target: el, app: app, mode: .fill, source: info.source,
+                          programs: info.programs)
             return
         }
 
@@ -127,7 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                       why + "\n\nThe PIN will be typed as keystrokes (Return is not pressed)."
                           + " Only continue if this really is your security key's PIN prompt.",
                       action: "Type PIN") else { return }
-        unlockAndType(reason: reason, target: el, app: app, mode: .keystrokes, source: nil)
+        unlockAndType(reason: reason, target: el, app: app, mode: .keystrokes, source: nil, programs: nil)
     }
 
     /// How long a copied PIN stays on the clipboard.
@@ -142,10 +193,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         PinVault.unlock(reason: "copy your security key PIN to the clipboard") { [weak self] result in
             DispatchQueue.main.async {
                 self?.busy = false
-                guard var pin = try? result.get() else {
+                guard var session = try? result.get() else {
                     if case .failure(let error) = result { self?.report(error) }
                     return
                 }
+                var pin = session.pin
+                PinVault.wipe(&session.pin)
                 let text = String(decoding: pin, as: UTF8.self)
                 PinVault.wipe(&pin)
                 let pb = NSPasteboard.general
@@ -177,14 +230,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             app = AX.app(of: match.element)   // focus left the prompt for the alert; give it back
         }
         unlockAndType(reason: "type your security key PIN into \(match.appName)", target: match.element,
-                      app: app, mode: .fill, source: match.source)
+                      app: app, mode: .fill, source: match.source, programs: match.programs)
     }
 
     /// Touch ID, then puts the PIN into `target` only once it has keyboard focus again.
     /// `app` is re-activated first (focus left it for our confirmation alert).
     /// `source` identifies a recognized prompt's requester, for the re-prompt check in `autoFill`.
+    /// `programs` (recognized prompts only) are checked against the trusted list after Touch ID: a new
+    /// or changed one needs the user's OK, and all must be unchanged right before the PIN goes in.
     private func unlockAndType(reason: String, target: AXUIElement, app: NSRunningApplication?, mode: Mode,
-                               source: pid_t?) {
+                               source: pid_t?, programs: [Fingerprint.Observed]?) {
         guard !busy else { return }
         guard PinVault.isSet else { setPIN(); return }
         guard Typer.isTrusted(prompt: false) else {
@@ -194,18 +249,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         busy = true
         PinVault.unlock(reason: reason) { [weak self] result in
             DispatchQueue.main.async {
-                guard var pin = try? result.get() else {
+                guard var session = try? result.get() else {
                     self?.busy = false
                     if case .failure(let error) = result { self?.report(error) }
                     return
                 }
+                var pin = session.pin
+                PinVault.wipe(&session.pin)
                 guard let self else { PinVault.wipe(&pin); return }
+                var app = app
+                if let programs {
+                    switch self.approve(programs, session: session) {
+                    case .trusted: break
+                    case .approved: app = AX.app(of: target)   // focus left the prompt for the alert
+                    case .declined:
+                        PinVault.wipe(&pin)
+                        self.busy = false
+                        return
+                    }
+                }
                 app?.activate(options: [])
                 let ret = self.pressReturn
                 self.waitForFocus(on: target, attempts: 20) { ok in
                     let outcome: Typer.Outcome
                     if !ok {
                         outcome = .focusLost
+                    } else if let programs, !Self.unchanged(programs) {
+                        outcome = .notSettable("A program behind the prompt changed after it was checked.")
                     } else if mode == .fill {
                         outcome = Typer.fill(pin, into: target, pressReturn: ret)
                     } else {
@@ -223,6 +293,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+    }
+
+    private enum Approval { case trusted, approved, declined }
+
+    /// Compares the prompt's programs with the trusted list; asks about new or changed ones and,
+    /// if the user agrees, stores them.
+    private func approve(_ programs: [Fingerprint.Observed], session: PinVault.Session) -> Approval {
+        let known = Dictionary(session.trusted.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+        let pending = programs.map(\.program).filter { known[$0.path]?.hash != $0.hash }
+        guard !pending.isEmpty else { return .trusted }
+
+        var text = pending.map { p -> String in
+            var lines = ["\(p.path)"]
+            if let old = known[p.path] {
+                lines.append("CHANGED since you approved it")
+                lines.append("was: \(old.shortHash)" + (old.detail.map { " (\($0))" } ?? ""))
+                lines.append("now: \(p.shortHash)" + (p.detail.map { " (\($0))" } ?? ""))
+            } else {
+                lines.append("not seen before: \(p.shortHash)" + (p.detail.map { " (\($0))" } ?? ""))
+            }
+            return lines.joined(separator: "\n")
+        }.joined(separator: "\n\n")
+        if session.trustedUnreadable {
+            text = "The stored list of trusted programs could not be read (damaged or tampered with), "
+                + "so every program is treated as new.\n\n" + text
+        }
+        text += "\n\nAn update (macOS, Safari, Homebrew openssh) or an edited ssh-askpass script explains a change."
+            + " If you didn't expect one, cancel: nothing will be filled."
+        guard confirm(pending.count == 1 ? "Trust this program with your PIN?" : "Trust these programs with your PIN?",
+                      text, action: "Trust and Fill") else { return .declined }
+
+        let paths = Set(pending.map(\.path))
+        let list = session.trusted.filter { !paths.contains($0.path) } + pending
+        do {
+            try PinVault.saveTrusted(list, session: session)
+        } catch {
+            showAlert("Could not save the trusted programs.", "\(error.localizedDescription)\n\nNothing was filled.")
+            return .declined
+        }
+        return .approved
+    }
+
+    /// True if every program still has the fingerprint that was checked.
+    private static func unchanged(_ programs: [Fingerprint.Observed]) -> Bool {
+        programs.allSatisfy { Fingerprint.compute($0.probe) == $0.program }
     }
 
     private func waitForFocus(on target: AXUIElement, attempts: Int, done: @escaping (Bool) -> Void) {
@@ -287,15 +402,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch {
             showAlert("Could not store the PIN.", error.localizedDescription)
         }
+        updateStatusIcon()
     }
 
     @objc func removePIN() {
+        guard confirm("Remove the stored PIN?",
+                      "Auto-detect, Type PIN and Copy PIN stop working until you set it again.",
+                      action: "Remove") else { return }
         do { try PinVault.remove() } catch { showAlert("Could not remove the PIN.", error.localizedDescription) }
+        updateStatusIcon()
     }
 
     @objc func toggleAutoDetect() {
         autoDetect.toggle()
         autoDetect ? watcher.start() : watcher.stop()
+        updateStatusIcon()
     }
 
     @objc func toggleReturn() { pressReturn.toggle() }

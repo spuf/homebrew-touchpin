@@ -7,7 +7,7 @@ Menu-bar app: when Safari asks for your YubiKey PIN, a Touch ID prompt appears a
 Requires macOS 13+, a Mac with Touch ID, and Xcode or the Command Line Tools (`xcode-select --install`).
 
 ```sh
-./build.sh install
+make install
 ```
 
 First launch:
@@ -68,7 +68,10 @@ concealed/transient so clipboard managers that honor those markers don't record 
 after 30 s unless you copied something else in the meantime. Anything that can read the clipboard can
 read it during that time.
 
-The menu-bar icon also has *Type PIN into Focused Field*, *Copy PIN*, *Auto-detect PIN Prompt*, *Change/Remove PIN*,
+The menu-bar icon shows state: the key head turns solid while a Touch ID request is in progress, and the
+icon is dimmed when auto-detect is off or no PIN is stored.
+
+The menu also has *Type PIN into Focused Field*, *Copy PIN*, *Auto-detect PIN Prompt*, *Change/Remove PIN*,
 *Press Return after PIN*, *Launch at Login*.
 
 *Type PIN into Focused Field* works on the field that has focus in the frontmost app. There is no global hotkey.
@@ -102,5 +105,5 @@ Your YubiKey still needs a physical touch, so the login stays two-factor (key + 
 ## Notes
 
 - Ad-hoc signed builds change identity on every rebuild, so macOS forgets the Accessibility permission.
-  Remove and re-add TouchPIN in that list, or build with `SIGN_ID=...` (see `build.sh`).
+  Remove and re-add TouchPIN in that list, or build with `make install SIGN_ID=...` (see the `Makefile`).
 - Uninstall: quit, delete `/Applications/TouchPIN.app` and `~/Library/Application Support/TouchPIN`.

@@ -17,7 +17,7 @@ all:
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp "$$(swift build -c release --show-bin-path)/TouchPIN" $(APP)/Contents/MacOS/TouchPIN
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
-	cp Resources/AppIcon.icns $(APP)/Contents/Resources/AppIcon.icns
+	cp Resources/AppIcon.icns Resources/MenuBarIcon.tiff Resources/MenuBarIconBusy.tiff $(APP)/Contents/Resources/
 	@# Hardened runtime: no debugger attach or dylib injection, so other processes cannot read the PIN.
 	codesign --force --options runtime --sign "$(SIGN_ID)" $(APP)
 	@echo "Built $(APP)"
