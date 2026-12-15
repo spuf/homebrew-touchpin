@@ -9,11 +9,12 @@ enum PinVault {
       switch self {
       case .noSecureEnclave: return "This Mac has no Secure Enclave / Touch ID."
       case .notSet: return "No PIN stored yet."
-      case .corrupt: return "Stored PIN data is unreadable. Set the PIN again."
+      case .corrupt: return "Stored PIN data is unreadable."
       case .accessControl: return "Could not create Touch ID access control."
       case .changed: return "The stored PIN was changed in the meantime."
       }
     }
+    var recoverySuggestion: String? { self == .corrupt ? "Set the PIN again." : nil }
   }
 
   fileprivate struct Blob: Codable, Sendable {
