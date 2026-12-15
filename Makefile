@@ -8,6 +8,8 @@
 
 SIGN_ID := $(or $(SIGN_ID),-)
 APP     := build/TouchPIN.app
+# Package.swift is the one place the minimum macOS is set; the bundle's LSMinimumSystemVersion is stamped from it.
+MIN_MACOS := $(shell sed -n 's/.*\.macOS("\([^"]*\)").*/\1/p' Package.swift)
 
 .PHONY: all install clean
 
@@ -17,6 +19,7 @@ all:
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp "$$(swift build -c release --show-bin-path)/TouchPIN" $(APP)/Contents/MacOS/TouchPIN
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
+	plutil -replace LSMinimumSystemVersion -string "$(MIN_MACOS)" $(APP)/Contents/Info.plist
 	cp Resources/AppIcon.icns Resources/MenuBarIcon.tiff Resources/MenuBarIconBusy.tiff $(APP)/Contents/Resources/
 	@# Hardened runtime: no debugger attach or dylib injection, so other processes cannot read the PIN.
 	codesign --force --options runtime --sign "$(SIGN_ID)" $(APP)
