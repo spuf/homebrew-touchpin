@@ -215,8 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
           + " Only continue if this really is your security key's PIN prompt.",
         action: "Type PIN")
     else { return }
-    unlockAndType(
-      reason: reason, target: el, app: app, mode: .keystrokes, source: nil, programs: nil)
+    unlockAndType(appName: info.appName, target: el, app: app, prompt: nil)
   }
 
   /// How long a copied PIN stays on the clipboard.
@@ -385,7 +384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     guard !pending.isEmpty else { return .trusted }
 
     var text = pending.map { p -> String in
-      var lines = ["\(p.path)"]
+      var lines = [p.path]
       if let old = known[p.path] {
         lines.append("CHANGED since you approved it")
         lines.append("was: \(old.shortHash)" + (old.detail.map { " (\($0))" } ?? ""))

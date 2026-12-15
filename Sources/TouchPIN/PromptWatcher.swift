@@ -162,24 +162,18 @@ final class PromptWatcher {
     let parentPath: String?
     /// Fingerprints of the programs behind the prompt (only for Safari / osascript).
     let programs: [Fingerprint.Observed]
+    /// The first collected text matching each known prompt; matched once in `inspect`.
+    let safariText: String?
+    let sshText: String?
 
     var isSecure: Bool { AX.isSecureField(role: role, subrole: subrole) }
 
     var isSafariSheet: Bool {
       bundleID == PromptWatcher.safariBundleID && containerRole == kAXSheetRole
     }
-    var safariText: String? {
-      texts.first {
-        $0.range(of: PromptWatcher.safariPrompt, options: [.regularExpression, .caseInsensitive])
-          != nil
-      }
-    }
     var hasSafariText: Bool { safariText != nil }
     var isOsascriptWindow: Bool {
       executablePath == PromptWatcher.osascriptPath && containerRole == kAXWindowRole
-    }
-    var sshText: String? {
-      texts.first { $0.range(of: PromptWatcher.sshPrompt, options: .regularExpression) != nil }
     }
     var hasSSHText: Bool { sshText != nil }
     /// osascript runs a script named ssh-askpass, started by an OpenSSH program.
@@ -291,7 +285,7 @@ final class PromptWatcher {
       return
     }
     rejected = nil
-    handled.append(el)
+    addHandled(el)
     onPrompt?(
       Match(element: el, appName: info.appName, source: info.source, programs: info.programs))
   }
@@ -342,6 +336,7 @@ final class PromptWatcher {
         if role == "AXWebArea" { continue }
         if role == kAXTextFieldRole || role == AX.secureTextFieldRole || role == kAXTextAreaRole {
           textFieldCount += 1
+          if stopEarly && textFieldCount > 1 { return nil }
         }
         texts += AX.labels(node, role: role)
         queue += AX.children(node)
@@ -400,7 +395,11 @@ final class PromptWatcher {
       signatureOK: signatureOK,
       scriptPath: scriptPath,
       parentPath: parentPath,
-      programs: programs)
+      programs: programs,
+      safariText: texts.first {
+        $0.range(of: safariPrompt, options: [.regularExpression, .caseInsensitive]) != nil
+      },
+      sshText: texts.first { $0.range(of: sshPrompt, options: .regularExpression) != nil })
   }
 
   /// True if the running process `pid` is validly signed and satisfies `requirement`.

@@ -57,6 +57,16 @@ enum Proc {
     return n > 0 ? String(decoding: buf[..<Int(n)], as: UTF8.self) : nil
   }
 
+  /// Opens `path` read-only without following a final symlink, and only if it is a regular file.
+  static func openRegularFile(_ path: String) throws -> (handle: FileHandle, info: stat) {
+    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { throw POSIXError(.EFTYPE) }
+    return (handle, st)
+  }
+
   static func currentDirectory(_ pid: pid_t) -> String? {
     var info = proc_vnodepathinfo()
     let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
