@@ -24,13 +24,35 @@ enum AX {
         var v: CFTypeRef?
         return AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &v) != .invalidUIElement
     }
+    /// Role and subrole in one round trip.
+    static func roleAndSubrole(_ el: AXUIElement) -> (role: String?, subrole: String?) {
+        var values: CFArray?
+        let names = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
+        guard AXUIElementCopyMultipleAttributeValues(el, names, [], &values) == .success,
+              let list = values as? [Any], list.count == 2 else { return (nil, nil) }
+        return (list[0] as? String, list[1] as? String)
+    }
+    static let secureTextFieldRole = "AXSecureTextField"
+    static func isSecureField(role: String?, subrole: String?) -> Bool {
+        subrole == kAXSecureTextFieldSubrole || role == secureTextFieldRole
+    }
+    /// The app that owns an element.
+    static func app(of el: AXUIElement) -> NSRunningApplication? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(el, &pid) == .success else { return nil }
+        return NSRunningApplication(processIdentifier: pid)
+    }
     /// Human-readable labels of an element (never reads a secure field's value).
     static func labels(_ el: AXUIElement) -> [String] {
+        labels(el, role: string(el, kAXRoleAttribute))
+    }
+    /// Same, for an element whose role was already fetched.
+    static func labels(_ el: AXUIElement, role: String?) -> [String] {
         var out: [String] = []
         for name in [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, "AXPlaceholderValue"] {
             if let s = string(el, name), !s.isEmpty { out.append(s) }
         }
-        if string(el, kAXRoleAttribute) == kAXStaticTextRole, let s = string(el, kAXValueAttribute), !s.isEmpty {
+        if role == kAXStaticTextRole, let s = string(el, kAXValueAttribute), !s.isEmpty {
             out.append(s)
         }
         if let titleEl = element(el, kAXTitleUIElementAttribute), let s = string(titleEl, kAXValueAttribute) {
@@ -51,6 +73,9 @@ final class PromptWatcher {
     struct Match {
         let element: AXUIElement
         let appName: String
+        /// The process that asked: the ssh client for ssh-askpass, else the app itself.
+        /// A new prompt from the same source right after a fill means the PIN was likely rejected.
+        let source: pid_t
     }
 
     /// The two prompts auto-detect accepts. Prompts are matched on their English wording.
@@ -69,10 +94,25 @@ final class PromptWatcher {
     /// Code-signing requirements: a bundle ID alone can be claimed by any app.
     static let safariRequirement = #"identifier "com.apple.Safari" and anchor apple"#
     static let osascriptRequirement = #"identifier "com.apple.osascript" and anchor apple"#
-    /// OpenSSH programs that run SSH_ASKPASS for a FIDO PIN.
-    static let sshParents: Set<String> = ["ssh", "ssh-add", "ssh-agent", "ssh-keygen", "ssh-sk-helper"]
+    /// OpenSSH programs that run SSH_ASKPASS for a FIDO PIN, by their real (symlink-resolved) path.
+    /// A matching name alone is not enough: any program can call itself "ssh". Accepted locations are
+    /// the system folders (SIP-protected), Homebrew (Apple silicon and Intel, incl. its Cellar) and MacPorts.
+    /// Note: Homebrew and MacPorts folders are writable by their owner, so they are trusted less than /usr.
+    static let sshParentPattern =
+        #"^(?:/usr/(?:bin|libexec)"#
+        + #"|/opt/homebrew/(?:bin|libexec|Cellar/openssh/[^/]+/(?:bin|libexec))"#
+        + #"|/usr/local/(?:bin|libexec|Cellar/openssh/[^/]+/(?:bin|libexec))"#
+        + #"|/opt/local/(?:bin|libexec))"#
+        + #"/(?:ssh|ssh-add|ssh-agent|ssh-keygen|ssh-sk-helper)$"#
+
+    /// `path` comes from proc_pidpath, which is already canonical (no symlinks, "." or "..").
+    static func isTrustedSSHParent(_ path: String) -> Bool {
+        return path.range(of: sshParentPattern, options: .regularExpression) != nil
+    }
 
     struct Inspection {
+        let pid: pid_t
+        let parentPID: pid_t?
         let role: String?
         let subrole: String?
         let appName: String
@@ -92,9 +132,7 @@ final class PromptWatcher {
         let scriptPath: String?
         let parentPath: String?
 
-        var isSecure: Bool {
-            subrole == kAXSecureTextFieldSubrole || role == "AXSecureTextField"
-        }
+        var isSecure: Bool { AX.isSecureField(role: role, subrole: subrole) }
 
         var isSafariSheet: Bool {
             bundleID == PromptWatcher.safariBundleID && containerRole == kAXSheetRole
@@ -114,7 +152,7 @@ final class PromptWatcher {
         var isFromSSH: Bool {
             guard let scriptPath, let parentPath else { return false }
             return (scriptPath as NSString).lastPathComponent == "ssh-askpass"
-                && PromptWatcher.sshParents.contains((parentPath as NSString).lastPathComponent)
+                && PromptWatcher.isTrustedSSHParent(parentPath)
         }
 
         /// Web-page fields are never matched, so the PIN can't be typed into a website.
@@ -125,6 +163,8 @@ final class PromptWatcher {
             return nil
         }
         var isPinPrompt: Bool { rule != nil }
+        /// See `Match.source`.
+        var source: pid_t { rule == .sshAskpass ? (parentPID ?? pid) : pid }
 
         /// Only the field itself, plus the one prompt sentence that matched (if any).
         var report: String {
@@ -148,8 +188,15 @@ final class PromptWatcher {
     }
 
     var onPrompt: ((Match) -> Void)?
+    /// While true (the app is busy filling or copying), fields are not looked at, and a prompt that
+    /// appears meanwhile is picked up once it is false again.
+    var isPaused = false
     private var timer: Timer?
     private var handled: AXUIElement?
+    /// Last focused secure field that was not a PIN prompt, and when it was checked.
+    /// It is re-checked only every `recheckInterval`, not on every tick.
+    private var rejected: (element: AXUIElement, at: Date)?
+    private static let recheckInterval: TimeInterval = 2
     private let systemWide = AXUIElementCreateSystemWide()
     private static let ownPID = ProcessInfo.processInfo.processIdentifier
 
@@ -157,12 +204,11 @@ final class PromptWatcher {
         AXUIElementSetMessagingTimeout(systemWide, 0.25)
     }
 
-    var isRunning: Bool { timer != nil }
-
     func start() {
         guard timer == nil else { return }
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
-        RunLoop.main.add(t, forMode: .common)
+        // Default mode only: no ticks while one of TouchPIN's own alerts is running modally.
+        RunLoop.main.add(t, forMode: .default)
         timer = t
     }
 
@@ -170,6 +216,7 @@ final class PromptWatcher {
         timer?.invalidate()
         timer = nil
         handled = nil
+        rejected = nil
     }
 
     func focusedElement() -> AXUIElement? {
@@ -177,17 +224,29 @@ final class PromptWatcher {
     }
 
     private func tick() {
-        guard AXIsProcessTrusted() else { return }
+        guard !isPaused, AXIsProcessTrusted() else { return }
         // Each PIN field triggers once; it is forgotten only when it disappears.
         if let h = handled, !AX.isAlive(h) { handled = nil }
         guard let el = focusedElement() else { return }
         if let h = handled, CFEqual(h, el) { return }
-        guard let info = Self.inspect(el), info.isPinPrompt else { return }
+        if let r = rejected, CFEqual(r.element, el), Date().timeIntervalSince(r.at) < Self.recheckInterval { return }
+        // Cheap pre-check: only secure text fields can match, so skip the full inspection otherwise.
+        let kind = AX.roleAndSubrole(el)
+        guard AX.isSecureField(role: kind.role, subrole: kind.subrole) else { return }
+        guard let info = Self.inspect(el, kind: kind, stopEarly: true), info.isPinPrompt else {
+            rejected = (el, Date())
+            return
+        }
+        rejected = nil
         handled = el
-        onPrompt?(Match(element: el, appName: info.appName))
+        onPrompt?(Match(element: el, appName: info.appName, source: info.source))
     }
 
-    static func inspect(_ el: AXUIElement) -> Inspection? {
+    /// Everything auto-detect looks at for `el`. With `stopEarly`, returns nil as soon as the field
+    /// can't be a PIN prompt (web page, or no dialog around it), skipping the costly dialog scan.
+    /// `kind` is the field's role and subrole, if the caller already fetched them.
+    static func inspect(_ el: AXUIElement, kind: (role: String?, subrole: String?)? = nil,
+                        stopEarly: Bool = false) -> Inspection? {
         var pid: pid_t = 0
         guard AXUIElementGetPid(el, &pid) == .success, pid != ownPID else { return nil }
         let app = NSRunningApplication(processIdentifier: pid)
@@ -207,6 +266,7 @@ final class PromptWatcher {
             }
             current = parent
         }
+        if stopEarly && (inWeb || container == nil) { return nil }
 
         let fieldLabels = AX.labels(el)
         var texts = fieldLabels
@@ -221,10 +281,10 @@ final class PromptWatcher {
                 visited += 1
                 let role = AX.string(node, kAXRoleAttribute)
                 if role == "AXWebArea" { continue }
-                if role == kAXTextFieldRole || role == "AXSecureTextField" || role == kAXTextAreaRole {
+                if role == kAXTextFieldRole || role == AX.secureTextFieldRole || role == kAXTextAreaRole {
                     textFieldCount += 1
                 }
-                texts += AX.labels(node)
+                texts += AX.labels(node, role: role)
                 queue += AX.children(node)
             }
         }
@@ -236,18 +296,23 @@ final class PromptWatcher {
         var signatureOK: Bool?
         var scriptPath: String?
         var parentPath: String?
+        var ppid: pid_t?
         if bundleID == safariBundleID {
             signatureOK = satisfies(pid, requirement: safariRequirement)
         } else if exePath == osascriptPath {
             signatureOK = satisfies(pid, requirement: osascriptRequirement)
             // argv: osascript <script> <prompt…>
             if let args = arguments(pid), args.count >= 2 { scriptPath = args[1] }
-            if let ppid = parentPID(pid) { parentPath = executablePath(ppid) }
+            ppid = parentPID(pid)
+            if let ppid { parentPath = executablePath(ppid) }
         }
 
+        let kind = kind ?? AX.roleAndSubrole(el)
         return Inspection(
-            role: AX.string(el, kAXRoleAttribute),
-            subrole: AX.string(el, kAXSubroleAttribute),
+            pid: pid,
+            parentPID: ppid,
+            role: kind.role,
+            subrole: kind.subrole,
             appName: app?.localizedName ?? "pid \(pid)",
             bundleID: bundleID,
             executablePath: exePath,

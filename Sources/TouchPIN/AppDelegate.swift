@@ -5,7 +5,14 @@ import ServiceManagement
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let watcher = PromptWatcher()
-    private var busy = false
+    /// A Touch ID request is in progress. Auto-detect is paused meanwhile.
+    private var busy = false {
+        didSet { watcher.isPaused = busy }
+    }
+    /// Which prompt source (see `PromptWatcher.Match.source`) a PIN was last filled for, and when.
+    private var lastFill: (source: pid_t, at: Date)?
+    /// The same source asking again this soon after a fill most likely means the PIN was rejected.
+    private static let repromptWindow: TimeInterval = 60
 
     private var pressReturn: Bool {
         get { UserDefaults.standard.object(forKey: "pressReturn") as? Bool ?? true }
@@ -40,13 +47,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let set = PinVault.isSet
+        let usable = set && !busy   // greyed out while a Touch ID request is in progress
 
-        let type = NSMenuItem(title: "Type PIN into Focused Field", action: set ? #selector(typePIN) : nil,
+        let type = NSMenuItem(title: "Type PIN into Focused Field", action: usable ? #selector(typePIN) : nil,
                               keyEquivalent: "")
         type.target = self
         menu.addItem(type)
 
-        let copy = NSMenuItem(title: "Copy PIN", action: set ? #selector(copyPIN) : nil, keyEquivalent: "")
+        let copy = NSMenuItem(title: "Copy PIN", action: usable ? #selector(copyPIN) : nil, keyEquivalent: "")
         copy.target = self
         menu.addItem(copy)
 
@@ -101,13 +109,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             showAlert("No field to fill.", "Click into the PIN field first, then choose Type PIN from the menu.")
             return
         }
-        var pid: pid_t = 0
-        AXUIElementGetPid(el, &pid)
-        let app = NSRunningApplication(processIdentifier: pid)
+        let app = AX.app(of: el)
         let reason = "type your security key PIN into \(info.appName)"
 
         if info.isPinPrompt {
-            unlockAndType(reason: reason, target: el, app: app, mode: .fill)
+            unlockAndType(reason: reason, target: el, app: app, mode: .fill, source: info.source)
             return
         }
 
@@ -117,17 +123,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if !info.isSecure {
             why += " It is not a password field, so the PIN would be visible there."
         }
-        let a = NSAlert()
-        a.alertStyle = .warning
-        a.messageText = "Type your PIN into this field?"
-        a.informativeText = why
-            + "\n\nThe PIN will be typed as keystrokes (Return is not pressed)."
-            + " Only continue if this really is your security key's PIN prompt."
-        a.addButton(withTitle: "Cancel")          // default (Return)
-        a.addButton(withTitle: "Type PIN")
-        NSApp.activate(ignoringOtherApps: true)
-        guard a.runModal() == .alertSecondButtonReturn else { return }
-        unlockAndType(reason: reason, target: el, app: app, mode: .keystrokes)
+        guard confirm("Type your PIN into this field?",
+                      why + "\n\nThe PIN will be typed as keystrokes (Return is not pressed)."
+                          + " Only continue if this really is your security key's PIN prompt.",
+                      action: "Type PIN") else { return }
+        unlockAndType(reason: reason, target: el, app: app, mode: .keystrokes, source: nil)
     }
 
     /// How long a copied PIN stays on the clipboard.
@@ -149,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let text = String(decoding: pin, as: UTF8.self)
                 PinVault.wipe(&pin)
                 let pb = NSPasteboard.general
-                pb.clearContents()
+                pb.prepareForNewContents(with: .currentHostOnly)   // keep it off Universal Clipboard
                 pb.setString(text, forType: .string)
                 pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
                 pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
@@ -163,13 +163,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Auto-detect: Touch ID pops up as soon as a PIN field gets focus.
     private func autoFill(_ match: PromptWatcher.Match) {
+        var app: NSRunningApplication?
+        if let last = lastFill, last.source == match.source,
+           Date().timeIntervalSince(last.at) < Self.repromptWindow {
+            // The same ssh command / Safari asks again right after a fill: the stored PIN may be wrong,
+            // and every wrong try counts toward the key's PIN lockout. Don't retry it without asking.
+            guard confirm("Fill the PIN again?",
+                          "\(match.appName) is asking for the PIN again right after TouchPIN filled it."
+                              + " If the stored PIN is wrong, each try uses up one of your security key's PIN"
+                              + " attempts (after 8 wrong tries the key must be reset).\n\nIf the PIN was"
+                              + " rejected, cancel and update it with Change PIN…",
+                          action: "Fill Again") else { return }
+            app = AX.app(of: match.element)   // focus left the prompt for the alert; give it back
+        }
         unlockAndType(reason: "type your security key PIN into \(match.appName)", target: match.element,
-                      app: nil, mode: .fill)
+                      app: app, mode: .fill, source: match.source)
     }
 
     /// Touch ID, then puts the PIN into `target` only once it has keyboard focus again.
     /// `app` is re-activated first (focus left it for our confirmation alert).
-    private func unlockAndType(reason: String, target: AXUIElement, app: NSRunningApplication?, mode: Mode) {
+    /// `source` identifies a recognized prompt's requester, for the re-prompt check in `autoFill`.
+    private func unlockAndType(reason: String, target: AXUIElement, app: NSRunningApplication?, mode: Mode,
+                               source: pid_t?) {
         guard !busy else { return }
         guard PinVault.isSet else { setPIN(); return }
         guard Typer.isTrusted(prompt: false) else {
@@ -199,7 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     PinVault.wipe(&pin)
                     self.busy = false
                     switch outcome {
-                    case .filled: break
+                    case .filled: if let source { self.lastFill = (source, Date()) }
                     case .focusLost: NSSound.beep()
                     case .notSettable(let why):
                         self.showAlert("Could not fill the PIN.",
@@ -224,7 +239,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func report(_ error: Error) {
         if let la = error as? LAError {
-            if [LAError.Code.userCancel, .systemCancel, .appCancel].contains(la.code) { return }
+            if [LAError.Code.userCancel, .systemCancel, .appCancel, .userFallback].contains(la.code) { return }
+            if la.code == .biometryLockout {
+                showAlert("Touch ID is locked.",
+                          "Too many failed attempts. Unlock your Mac with your password, then try again.")
+                return
+            }
             if la.code == .biometryNotEnrolled || la.code == .biometryNotAvailable {
                 showAlert("Touch ID is not available.", la.localizedDescription)
                 return
@@ -259,8 +279,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard pin == second.stringValue else {
             showAlert("PINs don’t match.", ""); return setPIN()
         }
-        guard (4...63).contains(pin.utf8.count) else {
-            showAlert("A FIDO2 PIN is 4–63 characters.", ""); return setPIN()
+        guard pin.unicodeScalars.count >= 4, pin.utf8.count <= 63 else {
+            showAlert("A FIDO2 PIN is at least 4 characters and at most 63 bytes.", ""); return setPIN()
         }
         do {
             try PinVault.store(pin: pin)
@@ -300,7 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.showAlert("No focused element found.", "Is Accessibility permission granted?")
                 return
             }
-            let text = PromptWatcher.inspect(el)?.report ?? "Focused element belongs to TouchPIN itself."
+            let text = PromptWatcher.inspect(el)?.report ?? "Focused element belongs to TouchPIN itself, or its process could not be determined."
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(text, forType: .string)
@@ -313,6 +333,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    /// Warning alert whose default (Return) button is Cancel. True if the user chose `action`.
+    private func confirm(_ title: String, _ text: String, action: String) -> Bool {
+        let a = NSAlert()
+        a.alertStyle = .warning
+        a.messageText = title
+        a.informativeText = text
+        a.addButton(withTitle: "Cancel")
+        a.addButton(withTitle: action)
+        NSApp.activate(ignoringOtherApps: true)
+        return a.runModal() == .alertSecondButtonReturn
     }
 
     private func showAlert(_ title: String, _ text: String) {

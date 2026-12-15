@@ -39,6 +39,25 @@ If the same ssh command (or Safari) asks for the PIN again within 60 s of a fill
 stored PIN was rejected), TouchPIN asks before filling it again, since every wrong try counts toward
 the key's PIN lockout.
 
+### Program fingerprints
+
+For each recognized prompt TouchPIN takes a fingerprint of every program involved:
+
+- Safari rule: the Safari process.
+- ssh rule: the osascript process, the OpenSSH program that asked (`ssh`, `ssh-add`, …) and the
+  `ssh-askpass` script file.
+
+A signed program is identified by the cdhash of its **running** code (and the running code must still
+match its file); an unsigned program and the script by the SHA-256 of the file. After Touch ID, these are
+compared with the programs you approved before. If one is new, or its fingerprint changed, TouchPIN shows
+its path with the old and new fingerprint (and version) and fills only if you choose *Trust and Fill*.
+Right before filling it checks once more that nothing changed while the alert was open.
+
+The approved list is stored inside `pin.json`, encrypted and authenticated with a key that only exists
+after Touch ID, so no other program can add itself to it. Expect one question after a macOS, Safari or
+Homebrew openssh update, and after editing the ssh-askpass script. *Change PIN…* starts a new, empty list.
+A damaged or tampered list is treated as empty (everything is asked again), never as trusted.
+
 The PIN is only ever put into that one field: after Touch ID it waits for focus to return to it,
 and stops (with a beep) as soon as focus moves elsewhere.
 

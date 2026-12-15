@@ -28,7 +28,7 @@ enum Typer {
     /// The PIN never goes through the system-wide keyboard event stream: if the field doesn't
     /// accept a direct value, nothing is filled. Only the optional Return is sent as a keystroke.
     static func fill(_ pin: [UInt8], into el: AXUIElement, pressReturn: Bool) -> Outcome {
-        let scalars = decode(pin)
+        guard let scalars = decode(pin) else { return .notSettable(invalidPIN) }
         guard isFocused(el) else { return .focusLost }
         if let why = setValue(scalars, on: el) { return .notSettable(why) }
         if pressReturn {
@@ -42,7 +42,7 @@ enum Typer {
     /// Types the UTF-8 `pin` into `el` as keystrokes, one character at a time.
     /// Never presses Return. Stops as soon as `el` loses focus (part of the PIN may then be typed).
     static func type(_ pin: [UInt8], into el: AXUIElement) -> Outcome {
-        var scalars = decode(pin)
+        guard var scalars = decode(pin) else { return .notSettable(invalidPIN) }
         defer { for i in scalars.indices { scalars[i] = " " } }
         let source = CGEventSource(stateID: .privateState)
         for s in scalars {
@@ -82,7 +82,9 @@ enum Typer {
             // Can't verify; the value went only into this field, so leave it and let the user see.
             return nil
         }
-        if length == scalars.count { return nil }
+        // Fields may count Unicode scalars or UTF-16 units (they differ for emoji etc.).
+        let utf16Count = scalars.reduce(0) { $0 + UTF16.width($1) }
+        if length == scalars.count || length == utf16Count { return nil }
         // Didn't take: clear whatever is there.
         AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, "" as CFString)
         return "The value was set, but the field then held \(length) characters instead of \(scalars.count)."
@@ -97,17 +99,20 @@ enum Typer {
         }
     }
 
-    /// UTF-8 bytes → scalars, without building an intermediate String.
-    private static func decode(_ bytes: [UInt8]) -> [Unicode.Scalar] {
+    private static let invalidPIN = "The stored PIN is not valid text. Set the PIN again."
+
+    /// UTF-8 bytes → scalars, without building an intermediate String. Nil if the bytes are not
+    /// valid UTF-8 (rather than a silently shortened PIN).
+    private static func decode(_ bytes: [UInt8]) -> [Unicode.Scalar]? {
         var out: [Unicode.Scalar] = []
         var it = bytes.makeIterator()
         var decoder = UTF8()
-        loop: while true {
+        while true {
             switch decoder.decode(&it) {
             case .scalarValue(let s): out.append(s)
-            case .emptyInput, .error: break loop
+            case .emptyInput: return out
+            case .error: return nil
             }
         }
-        return out
     }
 }
