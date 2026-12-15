@@ -15,8 +15,6 @@ First launch:
 2. macOS asks for **Accessibility** access. Turn on TouchPIN in
    System Settings → Privacy & Security → Accessibility. This is needed to read the focused field and fill in the PIN.
 
-Or in Xcode: `open TouchPIN.xcodeproj`, then Run (⌘R). Signing is "Sign to Run Locally"; pick your team in Signing & Capabilities to keep the Accessibility permission across rebuilds.
-
 ## Use
 
 Safari shows the PIN sheet → **Touch ID prompt appears by itself** → finger → PIN typed → touch the YubiKey.
