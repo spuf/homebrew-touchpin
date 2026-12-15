@@ -1,5 +1,6 @@
 # make            → builds build/TouchPIN.app
 # make install    → also copies it to /Applications and launches it
+# make lint       → checks Swift style with swift-format (default style); fails on any finding
 # make clean      → removes all build output
 #
 # Optional: make install SIGN_ID="Apple Development: you@example.com (TEAMID)"
@@ -9,11 +10,13 @@
 SIGN_ID := $(or $(SIGN_ID),-)
 APP     := build/TouchPIN.app
 # Package.swift is the one place the minimum macOS is set; the bundle's LSMinimumSystemVersion is stamped from it.
-MIN_MACOS := $(shell sed -n 's/.*\.macOS("\([^"]*\)").*/\1/p' Package.swift)
+# `.macOS(.v27)` → 27.0, `.macOS(.v10_15)` → 10.15
+MIN_MACOS := $(shell sed -n 's/.*\.macOS(\.v\([0-9_]*\)).*/\1/p' Package.swift | tr _ . | sed 's/^[0-9]*$$/&.0/')
 
-.PHONY: all install clean
+.PHONY: all install lint clean
 
 all:
+	@[ "$(words $(MIN_MACOS))" = 1 ] || { echo "Could not read the minimum macOS from Package.swift (got '$(MIN_MACOS)')"; exit 1; }
 	swift build -c release
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
@@ -31,6 +34,9 @@ install: all
 	cp -R $(APP) /Applications/
 	open /Applications/TouchPIN.app
 	@echo "Installed to /Applications/TouchPIN.app"
+
+lint:
+	swift format lint --strict --recursive --parallel Package.swift Sources
 
 clean:
 	rm -rf .build build

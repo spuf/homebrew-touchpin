@@ -1,10 +1,10 @@
 # TouchPIN
 
-Menu-bar app: when Safari asks for your YubiKey PIN, a Touch ID prompt appears automatically; after your fingerprint the PIN is filled in for you (plus Return). The menu item *Type PIN into Focused Field* does the same manually.
+Menu-bar app: when Safari asks for your YubiKey PIN, a Touch ID prompt appears automatically; after your fingerprint the PIN is filled in for you (plus Return). The menu item *Type PIN* does the same manually.
 
 ## Build & run
 
-Requires macOS 13+, a Mac with Touch ID, and Xcode or the Command Line Tools (`xcode-select --install`).
+Requires macOS 27+, a Mac with Touch ID, and Xcode or the Command Line Tools (`xcode-select --install`).
 
 ```sh
 make install
@@ -32,7 +32,7 @@ Auto-detect watches the focused field (4×/s, via Accessibility) and fires only 
    A program with one of those names anywhere else is not accepted.
 
 In both cases the dialog must contain exactly one text field. The texts are matched in English.
-Each field fires once; if you cancel Touch ID, use *Type PIN into Focused Field* to try again.
+Each field fires once; if you cancel Touch ID, use *Type PIN* to try again.
 If the same ssh command (or Safari) asks for the PIN again within 60 s of a fill (usually because the
 stored PIN was rejected), TouchPIN asks before filling it again, since every wrong try counts toward
 the key's PIN lockout.
@@ -71,10 +71,16 @@ read it during that time.
 The menu-bar icon shows state: the key head turns solid while a Touch ID request is in progress, and the
 icon is dimmed when auto-detect is off or no PIN is stored.
 
-The menu also has *Type PIN into Focused Field*, *Copy PIN*, *Auto-detect PIN Prompt*, *Change/Remove PIN*,
-*Press Return after PIN*, *Launch at Login*.
+The menu is a single fixed list; items are greyed out, never hidden, when they don't apply:
 
-*Type PIN into Focused Field* works on the field that has focus in the frontmost app. There is no global hotkey.
+- a status line (Ready / Waiting for Touch ID… / No PIN stored / Auto-detect off). Without Accessibility
+  permission it becomes *Grant Accessibility Permission…*, which opens System Settings.
+- *Type PIN*, *Copy PIN*, *Auto-detect*
+- *Set/Change PIN…*, *Remove PIN…* (asks first), *Press Return after PIN*, *Launch at Login*,
+  *Inspect Focused Field in 3 s*
+- *Quit*
+
+*Type PIN* works on the field that has focus in the frontmost app. There is no global hotkey.
 
 - If it is one of the two prompts auto-detect recognizes, the PIN is filled exactly as auto-detect does
   (plus Return, if *Press Return after PIN* is on).
