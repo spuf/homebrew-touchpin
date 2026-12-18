@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Select newest Xcode 27
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
+          xcodebuild -version
+          swift --version
+
+      - name: Test
+        run: make test
+
+      - name: Build
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          make zip VERSION="$VERSION" BUILD="$GITHUB_RUN_NUMBER"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "build/TouchPIN-$VERSION.zip" \
+            --title "TouchPIN $VERSION" --generate-notes
+
+      - name: Update cask
+        run: |
+          SHA=$(shasum -a 256 "build/TouchPIN-$VERSION.zip" | cut -d' ' -f1)
+          git fetch --depth=1 origin main
+          git checkout -B main origin/main
+          sed -i '' -e "s/^  version \".*\"/  version \"$VERSION\"/" \
+                    -e "s/^  sha256 \".*\"/  sha256 \"$SHA\"/" Casks/touchpin.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "touchpin $VERSION"
+          git push origin main

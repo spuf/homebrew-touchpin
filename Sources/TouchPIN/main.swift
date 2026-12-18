@@ -8,14 +8,36 @@ import ServiceManagement
 
 enum Proc {
   static func satisfies(_ pid: pid_t, requirement: String) -> Bool {
-    guard let code = code(of: pid) else { return false }
-    var req: SecRequirement?
-    guard SecRequirementCreateWithString(requirement as CFString, [], &req) == errSecSuccess,
-      let req
-    else {
-      return false
-    }
+    guard let code = code(of: pid), let req = parse(requirement) else { return false }
     return SecCodeCheckValidity(code, [], req) == errSecSuccess
+  }
+
+  static func isValidRequirement(_ requirement: String) -> Bool { parse(requirement) != nil }
+
+  private static func parse(_ requirement: String) -> SecRequirement? {
+    var req: SecRequirement?
+    let status = SecRequirementCreateWithString(requirement as CFString, [], &req)
+    return status == errSecSuccess ? req : nil
+  }
+
+  /// Nil for ad-hoc signatures: theirs names one exact build, so it would break on every update.
+  static func designatedRequirement(_ pid: pid_t) -> String? {
+    guard let code = code(of: pid), SecCodeCheckValidity(code, [], nil) == errSecSuccess else {
+      return nil
+    }
+    let staticCode = unsafeBitCast(code, to: SecStaticCode.self)
+    var info: CFDictionary?
+    var req: SecRequirement?
+    var text: CFString?
+    guard
+      SecCodeCopySigningInformation(
+        staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+      let flags = (info as? [String: Any])?[kSecCodeInfoFlags as String] as? UInt32,
+      !SecCodeSignatureFlags(rawValue: flags).contains(.adhoc),
+      SecCodeCopyDesignatedRequirement(staticCode, [], &req) == errSecSuccess, let req,
+      SecRequirementCopyString(req, [], &text) == errSecSuccess
+    else { return nil }
+    return text as String?
   }
 
   static func code(of pid: pid_t) -> SecCode? {
@@ -92,6 +114,46 @@ enum Proc {
   }
 }
 
+/// Files in Application Support that only this user may read or write.
+enum PrivateFile {
+  static let directory = URL.applicationSupportDirectory.appending(
+    path: "TouchPIN", directoryHint: .isDirectory)
+
+  static func write(_ data: Data, to file: URL) throws {
+    let directory = file.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(
+      at: directory, withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+
+    let name = file.deletingPathExtension().lastPathComponent
+    let tmp = directory.appendingPathComponent(".\(name).\(UUID().uuidString).tmp")
+    let handle = try Proc.open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode: 0o600)
+    do {
+      try handle.write(contentsOf: data)
+      try handle.synchronize()
+      try handle.close()
+      guard rename(tmp.path, file.path) == 0 else { throw Proc.posixError() }
+    } catch {
+      unlink(tmp.path)
+      throw error
+    }
+  }
+
+  /// Nil if the file does not exist.
+  static func read(_ file: URL) throws -> Data? {
+    let opened: (handle: FileHandle, info: stat)
+    do {
+      opened = try Proc.openRegularFile(file.path)
+    } catch let e as POSIXError where e.code == .ENOENT {
+      return nil
+    }
+    guard opened.info.st_uid == getuid() else { throw POSIXError(.EPERM) }
+    return try opened.handle.readToEnd() ?? Data()
+  }
+}
+
 struct Program: Codable, Hashable {
   let kind: String
   let path: String
@@ -107,7 +169,7 @@ struct Program: Codable, Hashable {
 }
 
 enum Fingerprint {
-  enum Probe: Equatable {
+  enum Probe {
     case process(pid: pid_t, kind: String)
     case script(argument: String, pid: pid_t)
   }
@@ -157,15 +219,19 @@ enum Fingerprint {
     return Program(kind: kind, path: path, hash: "cdhash:" + hex(cdhash), detail: detail(dict))
   }
 
-  static func ofScript(_ argument: String, pid: pid_t) -> Program? {
+  static func resolveScript(_ argument: String, pid: pid_t) -> String? {
     var path = argument
     if !path.hasPrefix("/") {
       guard let cwd = Proc.currentDirectory(pid) else { return nil }
       path = (cwd as NSString).appendingPathComponent(path)
     }
     guard let real = realpath(path, nil) else { return nil }
-    let resolved = String(cString: real)
-    free(real)
+    defer { free(real) }
+    return String(cString: real)
+  }
+
+  static func ofScript(_ argument: String, pid: pid_t) -> Program? {
+    guard let resolved = resolveScript(argument, pid: pid) else { return nil }
     guard let digest = sha256(ofFile: resolved, maxSize: 1024 * 1024) else { return nil }
     return Program(kind: "script", path: resolved, hash: "sha256:" + digest, detail: nil)
   }
@@ -237,9 +303,7 @@ enum PinVault {
     fileprivate let blob: Blob
   }
 
-  static let directory = URL.applicationSupportDirectory.appending(
-    path: "TouchPIN", directoryHint: .isDirectory)
-  static let file = directory.appending(path: "pin.json")
+  static let file = PrivateFile.directory.appending(path: "pin.json")
 
   static var isSet: Bool { FileManager.default.fileExists(atPath: file.path) }
 
@@ -281,40 +345,18 @@ enum PinVault {
       ephemeral: ephemeral.publicKey.rawRepresentation,
       sealed: sealed,
       trusted: nil)
-    try write(JSONEncoder().encode(blob))
+    try write(blob)
   }
 
-  private static func write(_ data: Data) throws {
-    let fm = FileManager.default
-    try fm.createDirectory(
-      at: directory, withIntermediateDirectories: true,
-      attributes: [.posixPermissions: 0o700])
-    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-
-    let tmp = directory.appendingPathComponent(".pin.\(UUID().uuidString).tmp")
-    let handle = try Proc.open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode: 0o600)
-    do {
-      try handle.write(contentsOf: data)
-      try handle.synchronize()
-      try handle.close()
-      guard rename(tmp.path, file.path) == 0 else { throw Proc.posixError() }
-    } catch {
-      unlink(tmp.path)
-      throw error
-    }
+  private static func write(_ blob: Blob) throws {
+    try PrivateFile.write(JSONEncoder().encode(blob), to: file)
   }
 
   private static func read() throws -> Data {
-    let opened: (handle: FileHandle, info: stat)
-    do {
-      opened = try Proc.openRegularFile(file.path)
-    } catch let e as POSIXError where e.code == .ENOENT {
-      throw VaultError.notSet
-    } catch {
-      throw VaultError.corrupt
-    }
-    guard opened.info.st_uid == getuid() else { throw VaultError.corrupt }
-    return try opened.handle.readToEnd() ?? Data()
+    let data: Data?
+    do { data = try PrivateFile.read(file) } catch { throw VaultError.corrupt }
+    guard let data else { throw VaultError.notSet }
+    return data
   }
 
   private static func loadBlob() throws -> Blob {
@@ -364,30 +406,26 @@ enum PinVault {
   }
 
   static func trust(_ programs: [Program], session: Session) throws {
-    let paths = Set(programs.map(\.path))
-    try saveTrusted(
-      session.trusted.filter { !paths.contains($0.path) } + programs, session: session)
-  }
-
-  private static func saveTrusted(_ list: [Program], session: Session) throws {
+    let blob = session.blob
     let current = try loadBlob()
-    guard current.seKey == session.blob.seKey, current.sealed == session.blob.sealed else {
+    guard current.seKey == blob.seKey, current.sealed == blob.sealed else {
       throw VaultError.changed
     }
+    let paths = Set(programs.map(\.path))
+    let list = session.trusted.filter { !paths.contains($0.path) } + programs
     let json = try JSONEncoder().encode(list)
     guard
       let sealed = try AES.GCM.seal(
         json, using: session.trustKey,
-        authenticating: session.blob.sealed
+        authenticating: blob.sealed
       ).combined
     else {
       throw VaultError.corrupt
     }
-    let blob = session.blob
-    let updated = Blob(
-      version: 2, seKey: blob.seKey, ephemeral: blob.ephemeral, sealed: blob.sealed,
-      trusted: sealed)
-    try write(JSONEncoder().encode(updated))
+    try write(
+      Blob(
+        version: 2, seKey: blob.seKey, ephemeral: blob.ephemeral, sealed: blob.sealed,
+        trusted: sealed))
   }
 
   static func wipe<T: BitwiseCopyable>(_ bytes: inout [T]) {
@@ -426,9 +464,11 @@ extension PinVault.Session {
 }
 
 enum AX {
+  static let messagingTimeout: Float = 0.25
+
   nonisolated(unsafe) private static let systemWide: AXUIElement = {
     let e = AXUIElementCreateSystemWide()
-    AXUIElementSetMessagingTimeout(e, 0.25)
+    AXUIElementSetMessagingTimeout(e, messagingTimeout)
     return e
   }()
 
@@ -456,13 +496,23 @@ enum AX {
     var v: CFTypeRef?
     return AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &v) != .invalidUIElement
   }
-  static func roleAndSubrole(_ el: AXUIElement) -> (role: String?, subrole: String?) {
+  private static func roleAnd(_ name: String, of el: AXUIElement) -> (
+    role: String?, other: CFTypeRef?
+  ) {
     var values: CFArray?
-    let names = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
+    let names = [kAXRoleAttribute, name] as CFArray
     guard AXUIElementCopyMultipleAttributeValues(el, names, [], &values) == .success,
-      let list = values as? [Any], list.count == 2
+      let list = values as? [CFTypeRef], list.count == 2
     else { return (nil, nil) }
-    return (list[0] as? String, list[1] as? String)
+    return (list[0] as? String, list[1])
+  }
+  static func roleAndSubrole(_ el: AXUIElement) -> (role: String?, subrole: String?) {
+    let (role, subrole) = roleAnd(kAXSubroleAttribute, of: el)
+    return (role, subrole as? String)
+  }
+  static func roleAndParent(_ el: AXUIElement) -> (role: String?, parent: AXUIElement?) {
+    let (role, parent) = roleAnd(kAXParentAttribute, of: el)
+    return (role, parent.flatMap(asElement))
   }
   static let secureTextFieldRole = "AXSecureTextField"
   static func isSecureField(role: String?, subrole: String?) -> Bool {
@@ -516,7 +566,7 @@ final class AXFocusObserver {
 
     let refcon = Unmanaged.passUnretained(self).toOpaque()
     let app = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(app, 0.25)
+    AXUIElementSetMessagingTimeout(app, AX.messagingTimeout)
     let names = [
       kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
       kAXApplicationActivatedNotification,
@@ -556,11 +606,12 @@ final class FocusWait {
   private var done: ((Bool) -> Void)?
   private var observer: AXFocusObserver?
   private var timer: Timer?
+  private static let timeout: TimeInterval = 2
 
-  init(on target: AXUIElement, timeout: TimeInterval = 2, done: @escaping (Bool) -> Void) {
+  init(on target: AXUIElement, done: @escaping (Bool) -> Void) {
     self.target = target
     self.done = done
-    let t = Timer(timeInterval: timeout, repeats: false) { [weak self] _ in
+    let t = Timer(timeInterval: Self.timeout, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated { self?.finish(false) }
     }
     RunLoop.main.add(t, forMode: .common)
@@ -610,34 +661,32 @@ enum Typer {
     return CFEqual(focused, el)
   }
 
-  static func fill(_ pin: [UInt8], into el: AXUIElement, pressReturn: Bool) -> Outcome {
-    withScalars(pin) { scalars in
-      guard isFocused(el) else { return .focusLost }
-      if let why = setValue(scalars, on: el) { return .failed(why) }
-      if pressReturn {
-        usleep(30_000)
-        guard isFocused(el) else { return .focusLost }
-        postKey(returnKeyCode, source: CGEventSource(stateID: .privateState))
-      }
-      return .filled
-    }
-  }
-
-  static func type(_ pin: [UInt8], into el: AXUIElement) -> Outcome {
+  /// Types the PIN as keystrokes, which are added to what the field already contains.
+  static func type(_ pin: [UInt8], into el: AXUIElement, pressReturn: Bool) -> Outcome {
     withScalars(pin) { scalars in
       let source = CGEventSource(stateID: .privateState)
       for s in scalars {
         guard isFocused(el) else { return .focusLost }
-        var units: [UniChar] = []
-        UTF16.encode(s) { units.append($0) }
+        var units = Array(s.utf16)
         postKey(0, source: source) {
           $0.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
         }
         PinVault.wipe(&units)
         usleep(8_000)
       }
+      if pressReturn {
+        usleep(30_000)
+        guard isFocused(el) else { return .focusLost }
+        postKey(returnKeyCode, source: source)
+      }
       return .filled
     }
+  }
+
+  /// False if the field doesn't report its length.
+  static func hasText(_ el: AXUIElement) -> Bool {
+    if let length = AX.attr(el, kAXNumberOfCharactersAttribute) as? Int { return length > 0 }
+    return AX.string(el, kAXValueAttribute)?.isEmpty == false
   }
 
   private static func withScalars(
@@ -646,37 +695,6 @@ enum Typer {
     guard var scalars = decode(pin) else { return .failed(invalidPIN) }
     defer { PinVault.wipe(&scalars) }
     return body(scalars)
-  }
-
-  private static func setValue(_ scalars: [Unicode.Scalar], on el: AXUIElement) -> String? {
-    var settable: DarwinBoolean = false
-    let check = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
-    guard check == .success else {
-      return "Asking whether AXValue is settable failed (AXError \(check.rawValue))."
-    }
-    guard settable.boolValue else { return "The field reports AXValue as not settable." }
-
-    func clear() { AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, "" as CFString) }
-    var view = String.UnicodeScalarView()
-    view.append(contentsOf: scalars)
-    let set = AXUIElementSetAttributeValue(
-      el, kAXValueAttribute as CFString, String(view) as CFString)
-    guard set == .success else {
-      clear()
-      return "Setting AXValue failed (AXError \(set.rawValue))."
-    }
-
-    let length =
-      (AX.attr(el, kAXNumberOfCharactersAttribute) as? Int)
-      ?? (AX.string(el, kAXValueAttribute)).flatMap { $0.isEmpty ? nil : $0.unicodeScalars.count }
-    guard let length else {
-      return nil
-    }
-    let utf16Count = scalars.reduce(0) { $0 + UTF16.width($1) }
-    if length == scalars.count || length == utf16Count { return nil }
-    clear()
-    return
-      "The value was set, but the field then held \(length) characters instead of \(scalars.count)."
   }
 
   private static func postKey(
@@ -709,156 +727,360 @@ enum Typer {
   }
 }
 
-@MainActor
-final class PromptWatcher {
-  struct Rule: Sendable {
-    enum App: Sendable {
-      case bundleID(String)
-      case executable(String)
+struct FieldRule: Codable, Equatable, Sendable {
+  struct Entry: Codable, Equatable, Sendable {
+    enum Kind: String, Codable, Sendable { case app, script, parent }
+
+    let kind: Kind
+    let path: String
+    /// Missing for scripts and for ad-hoc or unsigned programs: only their fingerprint is checked.
+    let requirement: String?
+  }
+
+  let id: UUID
+  var name: String
+  let stack: [Entry]
+  let container: String
+  var text: String
+  var isRegex: Bool
+
+  static let containers: Set<String> = [
+    kAXSheetRole, kAXWindowRole, kAXPopoverRole, "AXDialog",
+  ]
+  static let maxNameLength = 100
+  static let maxPatternLength = 500
+  static let maxTextLength = 1000
+
+  /// Why this rule must not be used, or nil if it is valid.
+  var problem: String? {
+    if Self.normalize(name).isEmpty { return "The name is empty." }
+    if Self.normalize(text).isEmpty { return "The dialog text is empty." }
+    if name.count > Self.maxNameLength {
+      return "The name is longer than \(Self.maxNameLength) characters."
     }
+    // The approval dialog shows these, so they must not be able to fake its layout.
+    for shown in [name, text] + stack.map(\.path)
+    where shown.rangeOfCharacter(from: Self.unprintable) != nil {
+      return "The rule contains line breaks or invisible characters."
+    }
+    if text.count > Self.maxPatternLength {
+      return "The dialog text is longer than \(Self.maxPatternLength) characters."
+    }
+    if isRegex {
+      guard let regex = Self.regex(text) else {
+        return "The dialog text is not a valid regular expression."
+      }
+      if Self.found(regex, in: "") { return "The regular expression matches any text." }
+    }
+    if !Self.containers.contains(container) { return "The container is unknown." }
+    return stackProblem
+  }
 
-    let name: String
-    let app: App
-    let requirement: String
-    let container: String
-    let prompt: String
-    let promptOptions: String.CompareOptions
-    let askpass: Bool
+  private var stackProblem: String? {
+    let kinds = stack.map(\.kind)
+    let valid: [[Entry.Kind]] = [
+      [.app], [.app, .script], [.app, .parent], [.app, .script, .parent],
+    ]
+    guard valid.contains(kinds), stack.allSatisfy({ $0.path.hasPrefix("/") }) else {
+      return "The program list is invalid."
+    }
+    if ProgramStack.isInterpreter(stack[0].path), !kinds.contains(.script) {
+      return "\(stack[0].path) runs scripts, but the rule names no script."
+    }
+    for entry in stack {
+      guard let requirement = entry.requirement else { continue }
+      if entry.kind == .script || !Proc.isValidRequirement(requirement) {
+        return "The signature requirement of \(entry.path) is invalid."
+      }
+    }
+    return nil
+  }
 
-    var programCount: Int { askpass ? 3 : 1 }
+  func matches(text candidate: String) -> Bool {
+    let candidate = Self.normalize(candidate)
+    if isRegex { return Self.regex(text).map { Self.found($0, in: candidate) } ?? false }
+    let needle = Self.normalize(text)
+    return !needle.isEmpty && candidate.range(of: needle, options: .caseInsensitive) != nil
+  }
 
-    func matches(bundleID: String?, executablePath: String?) -> Bool {
-      switch app {
-      case .bundleID(let id): bundleID == id
-      case .executable(let path): executablePath == path
+  func matches(executable path: String?) -> Bool {
+    guard let path, let first = stack.first else { return false }
+    return Self.comparable(first.path) == Self.comparable(path)
+  }
+
+  func matches(stack live: ProgramStack) -> Bool {
+    live.problem == nil && live.programs.count == stack.count
+      && zip(stack, live.programs).allSatisfy {
+        $0.kind == $1.kind && Self.comparable($0.path) == Self.comparable($1.path)
+      }
+  }
+
+  func signaturesOK(_ live: ProgramStack) -> Bool {
+    matches(stack: live)
+      && zip(stack, live.programs).allSatisfy { entry, program in
+        guard let requirement = entry.requirement else { return true }
+        guard case .process(let pid, _) = program.probe else { return false }
+        return Proc.satisfies(pid, requirement: requirement)
+      }
+  }
+
+  var textSummary: String { (isRegex ? "matches regex" : "contains") + " “\(text)”" }
+
+  /// The rule as an entry of the approved-program list, so a new or edited rule needs approval.
+  var approval: Program? {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    guard let json = try? encoder.encode(self) else { return nil }
+    return Program(
+      kind: "rule", path: "rule:" + id.uuidString,
+      hash: "sha256:" + Fingerprint.hex(Data(SHA256.hash(data: json))), detail: name)
+  }
+
+  private static let unprintable = CharacterSet.controlCharacters.union(.newlines)
+
+  /// Collapses whitespace, so line breaks in a dialog don't matter, drops invisible characters
+  /// and bounds the length.
+  static func normalize(_ text: String) -> String {
+    let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    let visible = line.unicodeScalars.filter { !unprintable.contains($0) }
+    return String(String(String.UnicodeScalarView(visible)).prefix(maxTextLength))
+  }
+
+  /// Homebrew moves a program to a new folder with each version.
+  static func comparable(_ path: String) -> String {
+    path.replacingOccurrences(
+      of: #"/Cellar/([^/]+)/[^/]+/"#, with: "/Cellar/$1/*/", options: .regularExpression)
+  }
+
+  private static func regex(_ pattern: String) -> NSRegularExpression? {
+    try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
+  }
+
+  private static func found(_ regex: NSRegularExpression, in text: String) -> Bool {
+    regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+  }
+}
+
+/// The program that owns a field, the script it runs (for interpreters) and its direct parent.
+struct ProgramStack {
+  struct Running {
+    let kind: FieldRule.Entry.Kind
+    let path: String
+    let probe: Fingerprint.Probe
+  }
+
+  private(set) var programs: [Running] = []
+  private(set) var parentPID: pid_t?
+  private(set) var problem: String?
+
+  init(programs: [Running]) { self.programs = programs }
+
+  init(pid: pid_t) {
+    guard let path = Proc.executablePath(pid) else {
+      problem = "The program could not be determined."
+      return
+    }
+    programs.append(Running(kind: .app, path: path, probe: .process(pid: pid, kind: "app")))
+
+    if Self.isInterpreter(path) {
+      if let args = Proc.arguments(pid), args.count >= 2, !args[1].hasPrefix("-"),
+        let script = Fingerprint.resolveScript(args[1], pid: pid)
+      {
+        programs.append(
+          Running(kind: .script, path: script, probe: .script(argument: args[1], pid: pid)))
+      } else {
+        problem = "\(path) runs scripts, and the script file could not be identified."
       }
     }
 
-    func matchesPrompt(_ text: String) -> Bool {
-      text.range(of: prompt, options: promptOptions.union(.regularExpression)) != nil
+    guard let parent = Proc.parentPID(pid) else {
+      problem = problem ?? "The parent process could not be determined."
+      return
+    }
+    guard parent > 1 else { return }
+    guard let parentPath = Proc.executablePath(parent) else {
+      problem = problem ?? "The parent process could not be determined."
+      return
+    }
+    parentPID = parent
+    programs.append(
+      Running(kind: .parent, path: parentPath, probe: .process(pid: parent, kind: "parent")))
+  }
+
+  static func isInterpreter(_ path: String) -> Bool {
+    (path as NSString).lastPathComponent.range(
+      of: #"^(osascript|(ba|z|k|da|c|tc)?sh|fish|python[\d.]*|ruby[\d.]*|perl[\d.]*"#
+        + #"|node|deno|bun|php[\d.]*|tclsh[\d.]*|wish[\d.]*|java)\z"#,
+      options: [.regularExpression, .caseInsensitive]) != nil
+  }
+}
+
+extension FieldRule {
+  enum DraftError: LocalizedError {
+    case refused(String)
+    var errorDescription: String? { if case .refused(let why) = self { why } else { nil } }
+  }
+
+  /// A rule for the inspected field, with everything but name and text fixed.
+  static func draft(from info: PromptWatcher.Inspection) throws -> FieldRule {
+    func refuse(_ why: String) -> DraftError { .refused(why) }
+    guard !info.inWebContent else { throw refuse("The field is part of a web page.") }
+    guard info.isSecure else { throw refuse("The focused field is not a password field.") }
+    guard let container = info.containerRole else {
+      throw refuse("The field is not in a window or dialog.")
+    }
+    guard info.dialogScanComplete else { throw refuse("The window is too large to check.") }
+    guard info.textFieldCount == 1 else {
+      throw refuse("The window must have exactly one text field, not \(info.textFieldCount).")
+    }
+    if let problem = info.stack.problem { throw refuse(problem) }
+    guard let text = suggestedText(info.texts) else {
+      throw refuse("The window has no text that could identify the prompt.")
+    }
+    for program in info.stack.programs where Fingerprint.compute(program.probe) == nil {
+      throw refuse("\(program.path) could not be verified.")
+    }
+
+    let script = info.stack.programs.first { $0.kind == .script }
+    return FieldRule(
+      id: UUID(),
+      name: String(
+        normalize(script.map { ($0.path as NSString).lastPathComponent } ?? info.appName)
+          .prefix(maxNameLength)),
+      stack: info.stack.programs.map { program in
+        var requirement: String?
+        if case .process(let pid, _) = program.probe {
+          requirement = Proc.designatedRequirement(pid)
+        }
+        return Entry(kind: program.kind, path: program.path, requirement: requirement)
+      },
+      container: container,
+      text: text,
+      isRegex: false)
+  }
+
+  static func suggestedText(_ texts: [String]) -> String? {
+    let text =
+      texts.first {
+        $0.range(of: #"\bPIN\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+      }
+      ?? texts.max { $0.count < $1.count }
+    return text.map { String($0.prefix(maxPatternLength)) }
+  }
+}
+
+@MainActor
+final class RuleStore {
+  static let shared = RuleStore(file: PrivateFile.directory.appending(path: "rules.json"))
+
+  private struct Contents: Codable {
+    let version: Int
+    let rules: [FieldRule]
+  }
+
+  private(set) var rules: [FieldRule] = []
+  /// Set when the file exists but can't be used. No rule is active then.
+  private(set) var loadProblem: String?
+  private let file: URL
+
+  init(file: URL) {
+    self.file = file
+    reload()
+  }
+
+  var active: [FieldRule] { rules.filter { $0.problem == nil } }
+
+  func reload() {
+    rules = []
+    loadProblem = nil
+    do {
+      guard let data = try PrivateFile.read(file) else { return }
+      let contents = try JSONDecoder().decode(Contents.self, from: data)
+      guard contents.version == 1 else {
+        loadProblem = "It has the unknown version \(contents.version)."
+        return
+      }
+      guard Set(contents.rules.map(\.id)).count == contents.rules.count else {
+        loadProblem = "Two rules have the same id."
+        return
+      }
+      rules = contents.rules
+    } catch is DecodingError {
+      loadProblem = "It is not valid rules JSON."
+    } catch {
+      loadProblem = error.localizedDescription
     }
   }
 
-  nonisolated static let rules: [Rule] = [
-    Rule(
-      name: "Safari security-key PIN sheet",
-      app: .bundleID("com.apple.Safari"),
-      requirement: #"identifier "com.apple.Safari" and anchor apple"#,
-      container: kAXSheetRole,
-      prompt: #"^\s*Enter the PIN to unlock your security key\b"#,
-      promptOptions: .caseInsensitive,
-      askpass: false),
-    Rule(
-      name: "ssh-askpass FIDO PIN dialog (osascript)",
-      app: .executable("/usr/bin/osascript"),
-      requirement: #"identifier "com.apple.osascript" and anchor apple"#,
-      container: kAXWindowRole,
-      prompt: #"^Enter PIN (and confirm user presence )?for (ECDSA|ED25519)-SK key "#,
-      promptOptions: [],
-      askpass: true),
-  ]
-
-  nonisolated static func candidate(bundleID: String?, executablePath: String?) -> Rule? {
-    rules.first { $0.matches(bundleID: bundleID, executablePath: executablePath) }
+  /// Adds the rule, or replaces the one with the same id. Replaces the file if it was unreadable.
+  func save(_ rule: FieldRule) throws {
+    reload()
+    var updated = rules
+    if let i = updated.firstIndex(where: { $0.id == rule.id }) {
+      updated[i] = rule
+    } else {
+      updated.append(rule)
+    }
+    try write(updated)
   }
 
-  nonisolated static func candidate(pid: pid_t) -> Rule? {
-    candidate(
-      bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
-      executablePath: Proc.executablePath(pid))
+  func delete(_ id: UUID) throws {
+    reload()
+    guard loadProblem == nil else { return }
+    try write(rules.filter { $0.id != id })
   }
 
-  private nonisolated static let sshParentPattern =
-    #"^(?:/usr/(?:bin|libexec)"#
-    + #"|/opt/homebrew/(?:bin|libexec|Cellar/openssh/[^/]+/(?:bin|libexec))"#
-    + #"|/usr/local/(?:bin|libexec|Cellar/openssh/[^/]+/(?:bin|libexec))"#
-    + #"|/opt/local/(?:bin|libexec))"#
-    + #"/(?:ssh|ssh-add|ssh-agent|ssh-keygen|ssh-sk-helper)\z"#
+  private func write(_ updated: [FieldRule]) throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    try PrivateFile.write(encoder.encode(Contents(version: 1, rules: updated)), to: file)
+    rules = updated
+    loadProblem = nil
+  }
+}
 
-  nonisolated static func isSSHAskpass(script: String?, parent: String?) -> Bool {
-    guard let script, let parent else { return false }
-    return (script as NSString).lastPathComponent == "ssh-askpass"
-      && parent.range(of: sshParentPattern, options: .regularExpression) != nil
+@MainActor
+final class PromptWatcher {
+  private static func candidates(_ executablePath: String?) -> [FieldRule] {
+    RuleStore.shared.active.filter { $0.matches(executable: executablePath) }
   }
 
   struct Inspection {
     let pid: pid_t
-    let parentPID: pid_t?
     let role: String?
     let subrole: String?
     let appName: String
-    let bundleID: String?
-    let executablePath: String?
-    let candidate: Rule?
-    let inWebContent: Bool
-    let containerRole: String?
-    let fieldLabels: [String]
-    let textFieldCount: Int
-    let dialogScanComplete: Bool
-    let signatureOK: Bool?
-    let scriptPath: String?
-    let parentPath: String?
-    let programs: [Fingerprint.Observed]
-    let promptText: String?
+    let candidates: [FieldRule]
+    let stack: ProgramStack
+    var inWebContent = false
+    var containerRole: String?
+    var textFieldCount = 0
+    var dialogScanComplete = true
+    var texts: [String] = []
+    var match: FieldRule?
+    var programs: [Fingerprint.Observed] = []
 
     var isSecure: Bool { AX.isSecureField(role: role, subrole: subrole) }
 
-    var isFromSSH: Bool { PromptWatcher.isSSHAskpass(script: scriptPath, parent: parentPath) }
+    // Each stage is also where `inspect(stopEarly:)` gives up, so both always agree.
+    var placed: [FieldRule] {
+      inWebContent ? [] : candidates.filter { $0.container == containerRole }
+    }
+    var scanOK: Bool { textFieldCount == 1 && dialogScanComplete }
+    var recognized: [FieldRule] { placed.filter { matchesText($0) } }
+    func matchesText(_ rule: FieldRule) -> Bool { texts.contains(where: rule.matches(text:)) }
 
-    var rule: Rule? {
-      guard let r = candidate, isSecure, !inWebContent, textFieldCount == 1, dialogScanComplete,
-        signatureOK == true, containerRole == r.container, promptText != nil,
-        programs.count == r.programCount, !r.askpass || isFromSSH
-      else { return nil }
-      return r
+    var rule: FieldRule? {
+      guard let match, isSecure, scanOK, programs.count == match.stack.count else { return nil }
+      return match
     }
     var isPinPrompt: Bool { rule != nil }
-    var source: pid_t { rule?.askpass == true ? (parentPID ?? pid) : pid }
-
-    var report: String {
-      let programLines =
-        programs.isEmpty
-        ? "none"
-        : programs.map { o in
-          "\n  \(o.program.kind): \(o.program.path) \(o.program.summary)"
-        }.joined()
-      func yn(_ b: Bool) -> String { b ? "yes" : "no" }
-      let labels =
-        fieldLabels.isEmpty
-        ? "none" : fieldLabels.map { "“\($0.prefix(80))”" }.joined(separator: ", ")
-      let prompt = promptText.map { "“\($0.prefix(160))”" } ?? "none matching a rule"
-      var ruleLine = "Rule: none (only Safari and osascript dialogs can match)"
-      if let r = candidate {
-        ruleLine = """
-          Rule: \(r.name) — in \(r.container) \(yn(containerRole == r.container)), \
-          prompt text \(yn(promptText != nil)), programs \(programs.count) of \(r.programCount)
-          """
-        if r.askpass {
-          ruleLine += """
-            \nssh-askpass: script \(scriptPath ?? "-"), started by \(parentPath ?? "-") \
-            → \(yn(isFromSSH))
-            """
-        }
-      }
-      return """
-        App: \(appName) (\(bundleID ?? "no bundle id"))
-        Executable: \(executablePath ?? "?")
-        Field: \(role ?? "?") / \(subrole ?? "-"), label \(labels)
-        Secure field: \(yn(isSecure))
-        In: \(containerRole ?? "?"), web page \(yn(inWebContent)), text fields \(textFieldCount)\
-        \(dialogScanComplete ? "" : " (dialog too large, scan incomplete)")
-        Apple signature: \(signatureOK.map(yn) ?? "not checked")
-        Programs: \(programLines)
-        Prompt text: \(prompt)
-        \(ruleLine)
-        → Auto-detect would trigger: \(rule.map { "YES — \($0.name)" } ?? "no")
-        """
-    }
+    var source: pid_t { rule == nil ? pid : stack.parentPID ?? pid }
   }
 
   var onPrompt: ((AXUIElement, Inspection) -> Void)?
   var isPaused = false
-  private var running = false
+  private var running: Bool { fallback != nil }
   private var activation: NSObjectProtocol?
   private var focusObserver: AXFocusObserver?
   private var fallback: Timer?
@@ -871,7 +1093,6 @@ final class PromptWatcher {
 
   func start() {
     guard !running else { return }
-    running = true
     activation = NSWorkspace.shared.notificationCenter.addObserver(
       forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
     ) { [weak self] note in
@@ -879,18 +1100,17 @@ final class PromptWatcher {
       let pid = app?.processIdentifier
       MainActor.assumeIsolated { self?.follow(pid) }
     }
-    let t = Timer(timeInterval: Self.recheckInterval, repeats: true) { [weak self] _ in
+    let t = Timer.scheduledTimer(withTimeInterval: Self.recheckInterval, repeats: true) {
+      [weak self] _ in
       MainActor.assumeIsolated { self?.fallbackTick() }
     }
     t.tolerance = 0.5
-    RunLoop.main.add(t, forMode: .default)
     fallback = t
     follow(NSWorkspace.shared.frontmostApplication?.processIdentifier)
   }
 
   func stop() {
     guard running else { return }
-    running = false
     if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
     activation = nil
     fallback?.invalidate()
@@ -903,7 +1123,7 @@ final class PromptWatcher {
     guard running else { return }
     if let pid, focusObserver?.pid != pid {
       focusObserver =
-        Self.candidate(pid: pid) == nil
+        Self.candidates(Proc.executablePath(pid)).isEmpty
         ? nil : AXFocusObserver(pid: pid) { [weak self] in self?.tick() }
     }
     focusObserver?.fire()
@@ -920,8 +1140,8 @@ final class PromptWatcher {
   }
 
   func markHandled(_ el: AXUIElement) {
-    addHandled(el)
-    if let r = rejected, CFEqual(r.element, el) { rejected = nil }
+    handled.removeAll { CFEqual($0, el) || !AX.isAlive($0) }
+    handled.append(el)
   }
 
   func recordFill(from source: pid_t) { lastFill = (source, Date()) }
@@ -929,11 +1149,6 @@ final class PromptWatcher {
   func filledRecently(_ source: pid_t) -> Bool {
     guard let last = lastFill, last.source == source else { return false }
     return Date().timeIntervalSince(last.at) < Self.repromptWindow
-  }
-
-  private func addHandled(_ el: AXUIElement) {
-    handled.removeAll { CFEqual($0, el) || !AX.isAlive($0) }
-    handled.append(el)
   }
 
   private func tick() {
@@ -952,7 +1167,7 @@ final class PromptWatcher {
       return
     }
     rejected = nil
-    addHandled(el)
+    markHandled(el)
     onPrompt?(el, info)
   }
 
@@ -962,111 +1177,151 @@ final class PromptWatcher {
   ) -> Inspection? {
     guard let pid = AX.pid(of: el), pid != ownPID else { return nil }
     let app = NSRunningApplication(processIdentifier: pid)
-    let bundleID = app?.bundleIdentifier
     let exePath = Proc.executablePath(pid)
-    let candidate = candidate(bundleID: bundleID, executablePath: exePath)
-    if stopEarly && candidate == nil { return nil }
+    let candidates = candidates(exePath)
+    if stopEarly && candidates.isEmpty { return nil }
     let kind = kind ?? AX.roleAndSubrole(el)
+    var info = Inspection(
+      pid: pid,
+      role: kind.role,
+      subrole: kind.subrole,
+      appName: app?.localizedName ?? "pid \(pid)",
+      candidates: candidates,
+      stack: ProgramStack(pid: pid))
 
-    var inWeb = false
     var container: AXUIElement?
-    var containerRole: String?
-    var current = el
+    var ancestor = AX.element(el, kAXParentAttribute)
     for _ in 0..<25 {
-      guard let parent = AX.element(current, kAXParentAttribute) else { break }
-      let role = AX.string(parent, kAXRoleAttribute)
-      if role == "AXWebArea" { inWeb = true }
-      if role == kAXSheetRole || role == kAXWindowRole || role == kAXPopoverRole
-        || role == "AXDialog"
-      {
-        container = parent
-        containerRole = role
+      guard let node = ancestor else { break }
+      let (role, parent) = AX.roleAndParent(node)
+      if role == "AXWebArea" {
+        info.inWebContent = true
+        if stopEarly { return nil }
+      }
+      if let role, FieldRule.containers.contains(role) {
+        container = node
+        info.containerRole = role
         break
       }
-      current = parent
+      ancestor = parent
     }
-    if stopEarly && (inWeb || container == nil || containerRole != candidate?.container) {
-      return nil
-    }
+    if stopEarly && info.placed.isEmpty { return nil }
 
-    let fieldLabels = AX.labels(el, role: kind.role)
-    var texts = fieldLabels
-    var textFieldCount = 0
-    var scanComplete = true
+    var texts = AX.labels(el, role: kind.role)
     if let container {
-      texts += AX.labels(container, role: containerRole)
+      texts += AX.labels(container, role: info.containerRole)
       let maxNodes = 400
       var queue: [AXUIElement] = []
       func enqueue(_ children: [AXUIElement]) {
         let room = maxNodes - queue.count
-        if children.count > room { scanComplete = false }
+        if children.count > room { info.dialogScanComplete = false }
         queue += children.prefix(room)
       }
       enqueue(AX.children(container))
       var head = 0
       while head < queue.count {
-        if stopEarly && !scanComplete { return nil }
+        if stopEarly && !info.dialogScanComplete { return nil }
         let node = queue[head]
         head += 1
         let role = AX.string(node, kAXRoleAttribute)
         if role == "AXWebArea" { continue }
         if role == kAXTextFieldRole || role == AX.secureTextFieldRole || role == kAXTextAreaRole {
-          textFieldCount += 1
-          if stopEarly && textFieldCount > 1 { return nil }
+          info.textFieldCount += 1
+          if stopEarly && info.textFieldCount > 1 { return nil }
         }
         texts += AX.labels(node, role: role)
-        if scanComplete { enqueue(AX.children(node)) }
+        if info.dialogScanComplete { enqueue(AX.children(node)) }
       }
     }
-    if stopEarly && (textFieldCount != 1 || !scanComplete) { return nil }
-    let promptText = candidate.flatMap { r in texts.first(where: r.matchesPrompt) }
-    if stopEarly && promptText == nil { return nil }
-
-    var signatureOK: Bool?
-    var scriptPath: String?
-    var parentPath: String?
-    var ppid: pid_t?
-    var probes: [Fingerprint.Probe] = []
-    if let candidate {
-      if candidate.askpass {
-        if let args = Proc.arguments(pid), args.count >= 2,
-          (args[0] as NSString).lastPathComponent == "osascript"
-        {
-          scriptPath = args[1]
-        }
-        ppid = Proc.parentPID(pid)
-        parentPath = ppid.flatMap(Proc.executablePath)
-        if stopEarly && !isSSHAskpass(script: scriptPath, parent: parentPath) { return nil }
-      }
-      signatureOK = Proc.satisfies(pid, requirement: candidate.requirement)
-      probes = [.process(pid: pid, kind: "app")]
-      if candidate.askpass {
-        if let ppid { probes.append(.process(pid: ppid, kind: "ssh")) }
-        if let scriptPath { probes.append(.script(argument: scriptPath, pid: pid)) }
-      }
+    if stopEarly && !info.scanOK { return nil }
+    for text in texts.map(FieldRule.normalize) where !text.isEmpty && !info.texts.contains(text) {
+      info.texts.append(text)
     }
-    let observed = probes.compactMap(Fingerprint.observe)
-    let programs = observed.count == probes.count ? observed : []
+    let recognized = info.recognized
+    if stopEarly && recognized.isEmpty { return nil }
 
-    return Inspection(
-      pid: pid,
-      parentPID: ppid,
-      role: kind.role,
-      subrole: kind.subrole,
-      appName: app?.localizedName ?? "pid \(pid)",
-      bundleID: bundleID,
-      executablePath: exePath,
-      candidate: candidate,
-      inWebContent: inWeb,
-      containerRole: containerRole,
-      fieldLabels: fieldLabels,
-      textFieldCount: textFieldCount,
-      dialogScanComplete: scanComplete,
-      signatureOK: signatureOK,
-      scriptPath: scriptPath,
-      parentPath: parentPath,
-      programs: programs,
-      promptText: promptText)
+    info.match = recognized.first { $0.signaturesOK(info.stack) }
+    guard info.match != nil else { return stopEarly ? nil : info }
+    let observed = info.stack.programs.compactMap { Fingerprint.observe($0.probe) }
+    if observed.count == info.stack.programs.count { info.programs = observed }
+    return info
+  }
+}
+
+/// The fields of a rule, shown as the accessory view of an alert.
+@MainActor
+final class RuleForm {
+  let view: NSView
+  let nameField = NSTextField()
+  private let textField = NSComboBox()
+  private let regexBox = NSButton(
+    checkboxWithTitle: "Regular expression", target: nil, action: nil)
+  private let rule: FieldRule
+  private let seenTexts: [String]
+
+  private static let fieldWidth: CGFloat = 340
+
+  /// `seenTexts` are the texts of the dialog the rule is made from; empty when editing.
+  init(_ rule: FieldRule, seenTexts: [String]) {
+    self.rule = rule
+    self.seenTexts = seenTexts
+
+    nameField.stringValue = rule.name
+    textField.stringValue = rule.text
+    textField.addItems(withObjectValues: seenTexts)
+    textField.completes = false
+    regexBox.state = rule.isRegex ? .on : .off
+
+    let stack = NSTextField(wrappingLabelWithString: Self.describe(rule.stack))
+    stack.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+    stack.textColor = .secondaryLabelColor
+    stack.lineBreakMode = .byCharWrapping
+    stack.preferredMaxLayoutWidth = Self.fieldWidth
+
+    func label(_ text: String) -> NSTextField { NSTextField(labelWithString: text) }
+    let grid = NSGridView(views: [
+      [label("Name:"), nameField],
+      [label("Programs:"), stack],
+      [label("Dialog text:"), textField],
+      [NSGridCell.emptyContentView, regexBox],
+    ])
+    grid.rowSpacing = 8
+    grid.columnSpacing = 8
+    grid.rowAlignment = .firstBaseline
+    grid.column(at: 0).xPlacement = .trailing
+    grid.column(at: 1).width = Self.fieldWidth
+    for field in [nameField, textField] {
+      field.widthAnchor.constraint(equalToConstant: Self.fieldWidth).isActive = true
+    }
+    grid.frame.size = grid.fittingSize
+    view = grid
+  }
+
+  var edited: FieldRule {
+    var new = rule
+    new.name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    new.text = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    new.isRegex = regexBox.state == .on
+    return new
+  }
+
+  var problem: String? {
+    let new = edited
+    if let problem = new.problem { return problem }
+    if !seenTexts.isEmpty, !seenTexts.contains(where: new.matches(text:)) {
+      return "The dialog text doesn’t match the dialog this rule is made from."
+    }
+    return nil
+  }
+
+  static func describe(_ stack: [FieldRule.Entry]) -> String {
+    stack.map { entry in
+      switch entry.kind {
+      case .app: entry.path
+      case .script: "running \(entry.path)"
+      case .parent: "started by \(entry.path)"
+      }
+    }.joined(separator: "\n")
   }
 }
 
@@ -1098,6 +1353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let menu = NSMenu()
     menu.delegate = self
     statusItem.menu = menu
+    NSApp.mainMenu = Self.editMenu()
 
     watcher.onPrompt = { [weak self] el, info in self?.autoFill(el, info) }
     if autoDetect { watcher.start() }
@@ -1106,6 +1362,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     if !PinVault.isSet {
       DispatchQueue.main.async { self.setPIN() }
     }
+  }
+
+  /// Never visible in a menu-bar app, but it makes ⌘C, ⌘V and so on work in dialogs.
+  private static func editMenu() -> NSMenu {
+    let edit = NSMenu(title: "Edit")
+    edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.addItem(
+      withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    let main = NSMenu()
+    main.addItem(NSMenuItem())
+    main.items[0].submenu = edit
+    return main
   }
 
   private static let iconIdle = statusImage("MenuBarIcon")
@@ -1146,6 +1417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   func menuNeedsUpdate(_ menu: NSMenu) {
     updateStatusIcon()
+    RuleStore.shared.reload()
     menu.removeAllItems()
     let set = PinVault.isSet
     let usable = set && !busy
@@ -1163,7 +1435,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(
       item(
         "Auto-detect", #selector(toggleAutoDetect), symbol: "eye",
-        subtitle: "Safari and ssh PIN prompts", on: autoDetect))
+        subtitle: Self.ruleCount(RuleStore.shared.active.count), on: autoDetect))
+    let rules = item("Rules", nil, symbol: "list.bullet")
+    rules.submenu = rulesMenu()
+    menu.addItem(rules)
     menu.addItem(.separator())
     menu.addItem(
       item(
@@ -1176,15 +1451,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       item(
         "Launch at Login", #selector(toggleLogin), symbol: "power",
         on: SMAppService.mainApp.status == .enabled))
-    menu.addItem(
-      item(
-        "Inspect Focused Field in 3 s", #selector(inspectFocused), symbol: "scope",
-        subtitle: "Diagnose auto-detect"))
     menu.addItem(.separator())
     let quit = item(
       "Quit", #selector(NSApplication.terminate(_:)), symbol: "xmark.circle", key: "q")
     quit.target = NSApp
     menu.addItem(quit)
+  }
+
+  private static func ruleCount(_ count: Int) -> String {
+    switch count {
+    case 0: "No rules yet"
+    case 1: "1 rule"
+    default: "\(count) rules"
+    }
+  }
+
+  private func rulesMenu() -> NSMenu {
+    let store = RuleStore.shared
+    let menu = NSMenu()
+    if let problem = store.loadProblem {
+      menu.addItem(
+        item(
+          "Rules file can’t be used", nil, symbol: "exclamationmark.triangle.fill",
+          subtitle: problem, enabled: false))
+    } else if store.rules.isEmpty {
+      menu.addItem(item("No rules yet", nil, symbol: nil, enabled: false))
+    }
+    for rule in store.rules {
+      let problem = rule.problem
+      let row = item(
+        rule.name.isEmpty ? "Unnamed rule" : rule.name, #selector(editRule(_:)),
+        symbol: problem == nil ? nil : "exclamationmark.triangle.fill",
+        subtitle: problem.map { "Not used: " + $0 } ?? String(rule.text.prefix(60)),
+        enabled: !busy)
+      row.representedObject = rule.id
+      menu.addItem(row)
+    }
+    menu.addItem(.separator())
+    menu.addItem(
+      item(
+        "Add Rule from Focused Field in 3 s…", #selector(addRule), symbol: "plus",
+        subtitle: "Click into the PIN field after choosing this", enabled: !busy))
+    return menu
   }
 
   private func statusRow() -> NSMenuItem {
@@ -1218,6 +1526,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     return i
   }
 
+  @objc func addRule() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+      guard !self.busy else { return }
+      guard let el = AX.focusedElement(), let info = PromptWatcher.inspect(el) else {
+        self.showAlert(
+          "No field to make a rule from",
+          "Click into the PIN field within 3 seconds. TouchPIN also needs Accessibility permission."
+        )
+        return
+      }
+      if let existing = info.rule {
+        self.showRule(existing)
+        return
+      }
+      do {
+        let draft = try FieldRule.draft(from: info)
+        if self.showRule(draft, seenTexts: info.texts) {
+          AX.app(of: el)?.activate(options: [])
+        }
+      } catch {
+        self.showAlert("Can’t make a rule for this field", error: error)
+      }
+    }
+  }
+
+  @objc func editRule(_ sender: NSMenuItem) {
+    guard !busy, let id = sender.representedObject as? UUID,
+      let rule = RuleStore.shared.rules.first(where: { $0.id == id })
+    else { return }
+    showRule(rule)
+  }
+
+  /// Returns whether the rule was saved. A new rule comes with the texts of its dialog.
+  @discardableResult
+  private func showRule(_ rule: FieldRule, seenTexts: [String]? = nil) -> Bool {
+    let isNew = seenTexts != nil
+    let intro =
+      "The PIN is filled when these programs show a dialog with this text. "
+      + "You approve the rule when it is first used."
+    let form = RuleForm(rule, seenTexts: seenTexts ?? [])
+    let alert = makeAlert(
+      isNew ? "Add rule" : "Edit rule", intro,
+      buttons: ["Save", "Cancel"] + (isNew ? [] : ["Delete"]))
+    if !isNew { alert.buttons[2].hasDestructiveAction = true }
+    alert.accessoryView = form.view
+    alert.window.initialFirstResponder = form.nameField
+
+    while true {
+      switch alert.runModal() {
+      case .alertFirstButtonReturn:
+        if let problem = form.problem {
+          alert.informativeText = problem + "\n\n" + intro
+          continue
+        }
+        return saveRule(form.edited)
+      case .alertThirdButtonReturn:
+        do {
+          try RuleStore.shared.delete(rule.id)
+        } catch {
+          showAlert("Could not delete the rule", error: error)
+        }
+        return false
+      default:
+        return false
+      }
+    }
+  }
+
+  private func saveRule(_ rule: FieldRule) -> Bool {
+    let store = RuleStore.shared
+    store.reload()
+    if let problem = store.loadProblem {
+      guard
+        confirm(
+          "Replace the rules file?",
+          "rules.json can’t be used. \(problem) Saving replaces it, and its rules are lost.",
+          action: "Replace")
+      else { return false }
+    }
+    do {
+      try store.save(rule)
+      return true
+    } catch {
+      showAlert("Could not save the rule", error: error)
+      return false
+    }
+  }
+
   @objc func typePIN() {
     guard let el = AX.focusedElement(), let info = PromptWatcher.inspect(el) else {
       showAlert(
@@ -1228,26 +1624,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     if info.isPinPrompt {
       guard okToFill(info) else { return }
       watcher.markHandled(el)
-      unlockAndType(appName: info.appName, target: el, reactivate: true, prompt: info)
-      return
+    } else {
+      var why = "The focused field in \(info.appName) is not a recognized security-key PIN prompt."
+      if info.inWebContent {
+        why += " It is part of a web page."
+      } else if !info.isSecure {
+        why += " It is not a password field, so the PIN would be visible there."
+      }
+      guard
+        confirm(
+          "Type your PIN into this field?",
+          why + """
+            \n\nThe PIN will be typed as keystrokes (Return is not pressed). \
+            Only continue if this really is your security key's PIN prompt.
+            """,
+          action: "Type PIN")
+      else { return }
     }
-
-    var why = "The focused field in \(info.appName) is not a recognized security-key PIN prompt."
-    if info.inWebContent {
-      why += " It is part of a web page."
-    } else if !info.isSecure {
-      why += " It is not a password field, so the PIN would be visible there."
-    }
-    guard
-      confirm(
-        "Type your PIN into this field?",
-        why + """
-          \n\nThe PIN will be typed as keystrokes (Return is not pressed). \
-          Only continue if this really is your security key's PIN prompt.
-          """,
-        action: "Type PIN")
-    else { return }
-    unlockAndType(appName: info.appName, target: el, reactivate: true, prompt: nil)
+    unlockAndType(info, target: el, reactivate: true)
   }
 
   private static let clipboardSeconds: TimeInterval = 30
@@ -1304,7 +1698,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private func autoFill(_ el: AXUIElement, _ info: PromptWatcher.Inspection) {
     let askedAgain = watcher.filledRecently(info.source)
     guard okToFill(info) else { return }
-    unlockAndType(appName: info.appName, target: el, reactivate: askedAgain, prompt: info)
+    unlockAndType(info, target: el, reactivate: askedAgain)
   }
 
   private func okToFill(_ info: PromptWatcher.Inspection) -> Bool {
@@ -1325,19 +1719,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   private func unlockAndType(
-    appName: String, target: AXUIElement, reactivate: Bool, prompt: PromptWatcher.Inspection?
+    _ info: PromptWatcher.Inspection, target: AXUIElement, reactivate: Bool
   ) {
+    let prompt = info.isPinPrompt ? info : nil
     guard canUnlock() else { return }
     guard Typer.isTrusted(prompt: true) else { return }
     busy = true
-    let reason = "type your security key PIN into \(appName)"
+    let reason = "type your security key PIN into \(info.appName)"
     Task { [weak self] in
       guard let self, case (var pin, let session)? = await self.unlock(reason: reason) else {
         return
       }
       var reactivate = reactivate
       if let prompt {
-        switch self.approve(prompt.programs, session: session) {
+        switch self.approve(prompt, session: session) {
         case .trusted: break
         case .approved: reactivate = true
         case .declined:
@@ -1355,12 +1750,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !ok {
           outcome = .focusLost
         } else if let prompt {
-          outcome =
-            Fingerprint.unchanged(prompt.programs)
-            ? Typer.fill(pin, into: target, pressReturn: ret)
-            : .failed("A program behind the prompt changed after it was checked.")
+          if !Fingerprint.unchanged(prompt.programs) {
+            outcome = .failed("A program behind the prompt changed after it was checked.")
+          } else if Typer.hasText(target) {
+            // Typing would add to it, and a wrong PIN uses up an attempt.
+            outcome = .failed("The field already contains text. Clear it, then choose Type PIN.")
+          } else {
+            outcome = Typer.type(pin, into: target, pressReturn: ret)
+          }
         } else {
-          outcome = Typer.type(pin, into: target)
+          outcome = Typer.type(pin, into: target, pressReturn: false)
         }
         PinVault.wipe(&pin)
         self.busy = false
@@ -1376,11 +1775,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   private enum Approval { case trusted, approved, declined }
 
-  private func approve(_ programs: [Fingerprint.Observed], session: PinVault.Session) -> Approval {
-    let pending = session.untrusted(programs.map(\.program))
+  private func approve(
+    _ info: PromptWatcher.Inspection, session: PinVault.Session
+  ) -> Approval {
+    guard let rule = info.rule, let ruleEntry = rule.approval else { return .declined }
+    let pending = session.untrusted([ruleEntry] + info.programs.map(\.program))
     guard !pending.isEmpty else { return .trusted }
+    let rulePending = pending.contains { $0.program == ruleEntry }
 
     var text = pending.map { p, old -> String in
+      if p == ruleEntry {
+        return """
+          Rule “\(rule.name)”: \(old == nil ? "not approved yet" : "CHANGED since you approved it")
+          \(RuleForm.describe(rule.stack))
+          dialog text \(rule.textSummary)
+          """
+      }
       var lines = [p.path]
       if let old {
         lines.append("CHANGED since you approved it")
@@ -1399,14 +1809,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         """ + text
     }
     text += """
-      \n\nAn update (macOS, Safari, Homebrew openssh) or an edited ssh-askpass script explains \
-      a change. If you didn't expect one, cancel: nothing will be filled.
+      \n\nA rule is new or changed only after you add or edit it. \
+      If you didn't expect this, cancel: nothing will be filled.
       """
+    let title =
+      switch (rulePending, pending.count) {
+      case (true, 1): "Trust this rule with your PIN?"
+      case (true, _): "Trust this rule and its programs with your PIN?"
+      case (false, 1): "Trust this program with your PIN?"
+      case (false, _): "Trust these programs with your PIN?"
+      }
     guard
-      confirm(
-        pending.count == 1
-          ? "Trust this program with your PIN?" : "Trust these programs with your PIN?",
-        text, action: "Trust and Fill")
+      confirm(title, text, action: "Trust and Fill")
     else { return .declined }
 
     do {
@@ -1515,23 +1929,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       showAlert(
         "Could not change Launch at Login", error: error,
         hint: "Move TouchPIN.app to /Applications first.")
-    }
-  }
-
-  @objc func inspectFocused() {
-    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-      guard let el = AX.focusedElement() else {
-        self.showAlert(
-          "No focused element found", "Check that TouchPIN has Accessibility permission.")
-        return
-      }
-      let text =
-        PromptWatcher.inspect(el)?.report
-        ?? "Focused element belongs to TouchPIN itself, or its process could not be determined."
-      let pb = NSPasteboard.general
-      pb.clearContents()
-      pb.setString(text, forType: .string)
-      self.showAlert("Focused field (copied to clipboard)", text)
     }
   }
 

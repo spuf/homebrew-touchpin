@@ -1,11 +1,14 @@
 SIGN_ID := $(or $(SIGN_ID),-)
+VERSION     ?= 1.0
+BUILD       ?= 1
 NAME      := TouchPIN
 BIN       := .build/release/$(NAME)
 APP       := build/$(NAME).app
+ZIP       := build/$(NAME)-$(VERSION).zip
 DEST      := /Applications/$(NAME).app
 RESOURCES := $(filter-out Resources/Info.plist Resources/AppIcon.icns,$(wildcard Resources/*))
 
-.PHONY: all install test lint clean
+.PHONY: all zip install test lint clean
 
 all:
 	swift build -c release
@@ -13,6 +16,8 @@ all:
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp $(BIN) $(APP)/Contents/MacOS/$(NAME)
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
+	plutil -replace CFBundleShortVersionString -string "$(VERSION)" $(APP)/Contents/Info.plist
+	plutil -replace CFBundleVersion -string "$(BUILD)" $(APP)/Contents/Info.plist
 	@# The minimum macOS comes from the deployment target SwiftPM compiled into the binary.
 	MIN_MACOS=$$(vtool -show-build $(BIN) | awk '/minos/ {print $$2}') && \
 	  [ -n "$$MIN_MACOS" ] || { echo "Could not read the minimum macOS from $(BIN)"; exit 1; }; \
@@ -25,6 +30,11 @@ all:
 	  --output-format human-readable-text --errors --warnings
 	codesign --force --options runtime --sign "$(SIGN_ID)" $(APP)
 	@echo "Built $(APP)"
+
+zip: all
+	rm -f $(ZIP)
+	ditto -c -k --keepParent $(APP) $(ZIP)
+	@echo "Built $(ZIP)"
 
 install: all
 	pkill -x $(NAME) 2>/dev/null || true
