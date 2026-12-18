@@ -17,7 +17,7 @@ cask "touchpin" do
 
   app "TouchPIN.app"
 
-  # Ad-hoc signed (no Developer ID): without this, Gatekeeper blocks every new version.
+  # Self-signed (no Developer ID): without this, Gatekeeper blocks every new version.
   postflight_steps do
     run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/TouchPIN.app"]
   end
@@ -27,7 +27,7 @@ cask "touchpin" do
   zap trash: "~/Library/Application Support/TouchPIN"
 
   caveats <<~EOS
-    Each version has a new ad-hoc signature, so after installing or upgrading grant
-    Accessibility access again (System Settings > Privacy & Security > Accessibility).
+    Grant Accessibility access on first launch (System Settings > Privacy & Security >
+    Accessibility). Releases share one signing certificate, so the grant survives upgrades.
   EOS
 end

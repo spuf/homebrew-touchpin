@@ -15,7 +15,9 @@ concurrency:
   group: release
 
 permissions:
-  contents: write
+  contents: write     # create the release and tag, update the cask on main
+  id-token: write     # sign the build provenance attestation
+  attestations: write # store it
 
 jobs:
   release:
@@ -26,7 +28,7 @@ jobs:
     steps:
       # Full history: a shallow checkout can come without tags, and the next
       # version is worked out from the latest tag.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -58,10 +60,64 @@ jobs:
           version: ${{ env.VERSION }}
           build-number: ${{ github.run_number }}
 
+      # Re-signs with the project's self-signed certificate instead of ad-hoc, so the
+      # designated requirement (and with it the Accessibility grant) stays the same
+      # across versions. Gatekeeper still doesn't trust it; the cask clears quarantine.
+      - name: Sign
+        env:
+          P12_BASE64: ${{ secrets.SIGNING_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.SIGNING_P12_PASSWORD }}
+          # SHA-256 fingerprint of the "TouchPIN Release" certificate (ECDSA P-384).
+          # Checked before signing and in the signed app; any other certificate fails the release.
+          CERT_SHA256: 641211E8BCB7730A6DD49080166A274ACE7528E1802E6350B57E5D6FE54BA66D
+        run: |
+          APP=build/DerivedData/Build/Products/Release/TouchPIN.app
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 16)
+          # Never leave the key behind, even when a later command fails.
+          trap 'security delete-keychain "$KEYCHAIN" 2>/dev/null; rm -f "$RUNNER_TEMP/signing.p12"' EXIT
+          echo "$P12_BASE64" | base64 -D > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 900 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/signing.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" \
+            -T /usr/bin/codesign -f pkcs12
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+
+          # codesign picks an identity by SHA-1; take it only from the certificate matching CERT_SHA256.
+          HASHES=$(security find-certificate -a -Z "$KEYCHAIN")
+          FOUND=$(awk '/^SHA-256 hash:/ {print $3}' <<< "$HASHES")
+          if [ "$FOUND" != "$CERT_SHA256" ]; then
+            echo "::error::Signing certificate is $FOUND, expected $CERT_SHA256"
+            exit 1
+          fi
+          IDENTITY=$(awk '/^SHA-1 hash:/ {print $3}' <<< "$HASHES")
+          codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" \
+            --options runtime --timestamp=none "$APP"
+
+          codesign --verify --strict --verbose=2 "$APP"
+          CERTS="$RUNNER_TEMP/signed-certs"
+          mkdir "$CERTS"
+          codesign -d --extract-certificates="$CERTS/cert" "$APP"
+          SIGNED=$(shasum -a 256 "$CERTS/cert0" | cut -d' ' -f1 | tr a-f A-F)
+          if [ "$SIGNED" != "$CERT_SHA256" ]; then
+            echo "::error::App is signed with $SIGNED, expected $CERT_SHA256"
+            exit 1
+          fi
+          {
+            echo "Signed with certificate SHA-256 $SIGNED"
+            codesign -d -r- "$APP" 2>&1 | grep designated
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Zip
         run: |
           ditto -c -k --keepParent build/DerivedData/Build/Products/Release/TouchPIN.app \
             "build/TouchPIN-$VERSION.zip"
+
+      # Signed SLSA provenance: check with `gh attestation verify <zip> --repo <owner/repo>`.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: build/TouchPIN-${{ env.VERSION }}.zip
 
       # Creates the tag on manual runs.
       - name: Release

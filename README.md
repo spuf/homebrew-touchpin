@@ -12,7 +12,21 @@ brew install --cask spuf/touchpin/touchpin
 
 On first launch, store your PIN, grant **Accessibility** (System Settings → Privacy & Security), and add rules (none by default).
 
-TouchPIN is ad-hoc signed, so the cask clears the quarantine flag, and every install or upgrade needs Accessibility granted again.
+TouchPIN is signed with its own self-signed certificate rather than an Apple Developer ID, so the cask clears the quarantine flag. Every release uses the same certificate, so Accessibility stays granted across upgrades.
+
+### Verifying a release
+
+Each release zip has a signed [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations) tying it to the commit and workflow run that built it:
+
+```sh
+gh attestation verify TouchPIN-1.2.3.zip --repo spuf/homebrew-touchpin
+```
+
+The app should be signed with the release certificate (ECDSA P-384), whose SHA-256 fingerprint is `641211E8BCB7730A6DD49080166A274ACE7528E1802E6350B57E5D6FE54BA66D`:
+
+```sh
+cd "$(mktemp -d)" && codesign -d --extract-certificates /Applications/TouchPIN.app && shasum -a 256 codesign0
+```
 
 ### From source
 
@@ -69,4 +83,4 @@ Without Homebrew: quit, then delete `/Applications/TouchPIN.app` and `~/Library/
 
 ## Releasing
 
-[CI](.github/workflows/ci.yml) tests every push and PR. To release, run **Actions → Release** on `main` with `patch`, `minor` or `major`; the tag is created only if tests and build pass. Pushing a `v1.2.3` tag also works. The [workflow](.github/workflows/release.yml) publishes `TouchPIN-1.2.3.zip` and updates `Casks/touchpin.rb` on `main`.
+[CI](.github/workflows/ci.yml) tests every push and PR. To release, run **Actions → Release** on `main` with `patch`, `minor` or `major`; the tag is created only if tests and build pass. Pushing a `v1.2.3` tag also works. The [workflow](.github/workflows/release.yml) signs the app, publishes `TouchPIN-1.2.3.zip` with a provenance attestation and updates `Casks/touchpin.rb` on `main`. Signing needs the repository secrets `SIGNING_P12_BASE64` (the base64 `.p12` of the "TouchPIN Release" certificate) and `SIGNING_P12_PASSWORD`; the workflow checks the certificate's SHA-256 fingerprint and refuses any other.
