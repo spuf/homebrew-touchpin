@@ -288,7 +288,7 @@ enum PinVault {
     var recoverySuggestion: String? { self == .corrupt ? "Set the PIN again." : nil }
   }
 
-  fileprivate struct Blob: Codable, Sendable {
+  struct Blob: Codable, Sendable {
     let version: Int
     let seKey: Data
     let ephemeral: Data
@@ -299,11 +299,12 @@ enum PinVault {
   struct Session: Sendable {
     let trusted: [Program]
     let trustedUnreadable: Bool
-    fileprivate let trustKey: SymmetricKey
-    fileprivate let blob: Blob
+    let trustKey: SymmetricKey
+    let blob: Blob
   }
 
-  static let file = PrivateFile.directory.appending(path: "pin.json")
+  /// Variable only so tests can point it elsewhere.
+  nonisolated(unsafe) static var file = PrivateFile.directory.appending(path: "pin.json")
 
   static var isSet: Bool { FileManager.default.fileExists(atPath: file.path) }
 
@@ -643,9 +644,11 @@ final class FocusWait {
 
 enum Typer {
   @discardableResult
-  static func isTrusted(prompt: Bool) -> Bool {
-    let key = "AXTrustedCheckOptionPrompt"
-    return AXIsProcessTrustedWithOptions([key: prompt] as CFDictionary)
+  static func isTrusted(prompt: Bool) -> Bool { trustCheck(prompt) }
+
+  /// Replaced by tests, so they never show the system prompt.
+  nonisolated(unsafe) static var trustCheck: (Bool) -> Bool = { prompt in
+    AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": prompt] as CFDictionary)
   }
 
   enum Outcome {
@@ -971,7 +974,8 @@ extension FieldRule {
 
 @MainActor
 final class RuleStore {
-  static let shared = RuleStore(file: PrivateFile.directory.appending(path: "rules.json"))
+  /// Variable only so tests can point it elsewhere.
+  static var shared = RuleStore(file: PrivateFile.directory.appending(path: "rules.json"))
 
   private struct Contents: Codable {
     let version: Int
@@ -1119,7 +1123,7 @@ final class PromptWatcher {
     rejected = nil
   }
 
-  private func follow(_ pid: pid_t?) {
+  func follow(_ pid: pid_t?) {
     guard running else { return }
     if let pid, focusObserver?.pid != pid {
       focusObserver =
@@ -1129,7 +1133,7 @@ final class PromptWatcher {
     focusObserver?.fire()
   }
 
-  private func fallbackTick() {
+  func fallbackTick() {
     let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
     if let focusObserver, focusObserver.pid == pid {
       tick()
@@ -1151,7 +1155,7 @@ final class PromptWatcher {
     return Date().timeIntervalSince(last.at) < Self.repromptWindow
   }
 
-  private func tick() {
+  func tick() {
     guard !isPaused, Typer.isTrusted(prompt: false) else { return }
     guard let el = AX.focusedElement() else { return }
     if handled.contains(where: { CFEqual($0, el) && AX.isAlive($0) }) { return }
@@ -1327,21 +1331,25 @@ final class RuleForm {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-  private var statusItem: NSStatusItem!
-  private let watcher = PromptWatcher()
-  private var busy = false {
+  var statusItem: NSStatusItem!
+  let watcher = PromptWatcher()
+  /// Replaced by tests, which can't click alerts or use Touch ID.
+  var runModal: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
+  var unlockPIN: (String) async throws -> (pin: [UInt8], session: PinVault.Session) =
+    PinVault.unlock(reason:)
+  var busy = false {
     didSet {
       watcher.isPaused = busy
       updateStatusIcon()
     }
   }
-  private var focusWait: FocusWait?
+  var focusWait: FocusWait?
 
-  private var pressReturn: Bool {
+  var pressReturn: Bool {
     get { UserDefaults.standard.bool(forKey: "pressReturn") }
     set { UserDefaults.standard.set(newValue, forKey: "pressReturn") }
   }
-  private var autoDetect: Bool {
+  var autoDetect: Bool {
     get { UserDefaults.standard.bool(forKey: "autoDetect") }
     set { UserDefaults.standard.set(newValue, forKey: "autoDetect") }
   }
@@ -1365,7 +1373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   /// Never visible in a menu-bar app, but it makes ⌘C, ⌘V and so on work in dialogs.
-  private static func editMenu() -> NSMenu {
+  static func editMenu() -> NSMenu {
     let edit = NSMenu(title: "Edit")
     edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
     edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
@@ -1382,7 +1390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private static let iconIdle = statusImage("MenuBarIcon")
   private static let iconBusy = statusImage("MenuBarIconBusy")
 
-  private static func statusImage(_ name: String) -> NSImage? {
+  static func statusImage(_ name: String) -> NSImage? {
     let image =
       Bundle.main.image(forResource: name)
       ?? NSImage(systemSymbolName: "touchid", accessibilityDescription: nil)
@@ -1390,13 +1398,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     return image
   }
 
-  private enum Status { case busy, noPIN, autoOff, ready }
+  enum Status { case busy, noPIN, autoOff, ready }
 
-  private var status: Status {
+  var status: Status {
     busy ? .busy : !PinVault.isSet ? .noPIN : !autoDetect ? .autoOff : .ready
   }
 
-  private var statusText: String {
+  var statusText: String {
     switch status {
     case .busy: "Waiting for Touch ID…"
     case .noPIN: "No PIN stored"
@@ -1405,7 +1413,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  private func updateStatusIcon() {
+  func updateStatusIcon() {
     guard let button = statusItem?.button else { return }
     let status = status
     button.image = busy ? Self.iconBusy : Self.iconIdle
@@ -1458,7 +1466,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(quit)
   }
 
-  private static func ruleCount(_ count: Int) -> String {
+  static func ruleCount(_ count: Int) -> String {
     switch count {
     case 0: "No rules yet"
     case 1: "1 rule"
@@ -1466,7 +1474,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  private func rulesMenu() -> NSMenu {
+  /// `text` cut to at most `limit` characters, ending in "…" when cut.
+  static func truncated(_ text: String, to limit: Int) -> String {
+    text.count <= limit ? text : text.prefix(limit - 1).trimmingCharacters(in: .whitespaces) + "…"
+  }
+
+  func rulesMenu() -> NSMenu {
     let store = RuleStore.shared
     let menu = NSMenu()
     if let problem = store.loadProblem {
@@ -1479,11 +1492,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     for rule in store.rules {
       let problem = rule.problem
+      let name = rule.name.isEmpty ? "Unnamed rule" : rule.name
+      let subtitle = problem.map { "Not used: " + $0 } ?? rule.text
       let row = item(
-        rule.name.isEmpty ? "Unnamed rule" : rule.name, #selector(editRule(_:)),
+        Self.truncated(name, to: 40), #selector(editRule(_:)),
         symbol: problem == nil ? nil : "exclamationmark.triangle.fill",
-        subtitle: problem.map { "Not used: " + $0 } ?? String(rule.text.prefix(60)),
-        enabled: !busy)
+        subtitle: Self.truncated(subtitle, to: 60), enabled: !busy)
+      row.toolTip = name + "\n" + subtitle
       row.representedObject = rule.id
       menu.addItem(row)
     }
@@ -1495,7 +1510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     return menu
   }
 
-  private func statusRow() -> NSMenuItem {
+  func statusRow() -> NSMenuItem {
     guard Typer.isTrusted(prompt: false) else {
       return item(
         "Grant Accessibility Permission…", #selector(openAccessibility),
@@ -1514,7 +1529,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     return row
   }
 
-  private func item(
+  func item(
     _ title: String, _ action: Selector?, symbol: String?, subtitle: String? = nil,
     on: Bool? = nil, enabled: Bool = true, key: String = ""
   ) -> NSMenuItem {
@@ -1560,7 +1575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   /// Returns whether the rule was saved. A new rule comes with the texts of its dialog.
   @discardableResult
-  private func showRule(_ rule: FieldRule, seenTexts: [String]? = nil) -> Bool {
+  func showRule(_ rule: FieldRule, seenTexts: [String]? = nil) -> Bool {
     let isNew = seenTexts != nil
     let intro =
       "The PIN is filled when these programs show a dialog with this text. "
@@ -1574,7 +1589,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     alert.window.initialFirstResponder = form.nameField
 
     while true {
-      switch alert.runModal() {
+      switch runModal(alert) {
       case .alertFirstButtonReturn:
         if let problem = form.problem {
           alert.informativeText = problem + "\n\n" + intro
@@ -1594,7 +1609,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  private func saveRule(_ rule: FieldRule) -> Bool {
+  func saveRule(_ rule: FieldRule) -> Bool {
     let store = RuleStore.shared
     store.reload()
     if let problem = store.loadProblem {
@@ -1669,14 +1684,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  private var clipboardPINChangeCount: Int?
+  var clipboardPINChangeCount: Int?
 
   func applicationWillTerminate(_ notification: Notification) {
     let pb = NSPasteboard.general
     if let count = clipboardPINChangeCount, pb.changeCount == count { pb.clearContents() }
   }
 
-  private func canUnlock() -> Bool {
+  func canUnlock() -> Bool {
     guard !busy else { return false }
     guard PinVault.isSet else {
       setPIN()
@@ -1685,9 +1700,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     return true
   }
 
-  private func unlock(reason: String) async -> (pin: [UInt8], session: PinVault.Session)? {
+  func unlock(reason: String) async -> (pin: [UInt8], session: PinVault.Session)? {
     do {
-      return try await PinVault.unlock(reason: reason)
+      return try await unlockPIN(reason)
     } catch {
       busy = false
       report(error)
@@ -1695,17 +1710,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  private func autoFill(_ el: AXUIElement, _ info: PromptWatcher.Inspection) {
+  func autoFill(_ el: AXUIElement, _ info: PromptWatcher.Inspection) {
     let askedAgain = watcher.filledRecently(info.source)
     guard okToFill(info) else { return }
     unlockAndType(info, target: el, reactivate: askedAgain)
   }
 
-  private func okToFill(_ info: PromptWatcher.Inspection) -> Bool {
+  func okToFill(_ info: PromptWatcher.Inspection) -> Bool {
     !watcher.filledRecently(info.source) || confirmFillAgain(info.appName)
   }
 
-  private func confirmFillAgain(_ appName: String) -> Bool {
+  func confirmFillAgain(_ appName: String) -> Bool {
     confirm(
       "Fill the PIN again?",
       """
@@ -1718,7 +1733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       action: "Fill Again")
   }
 
-  private func unlockAndType(
+  func unlockAndType(
     _ info: PromptWatcher.Inspection, target: AXUIElement, reactivate: Bool
   ) {
     let prompt = info.isPinPrompt ? info : nil
@@ -1773,9 +1788,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  private enum Approval { case trusted, approved, declined }
+  enum Approval { case trusted, approved, declined }
 
-  private func approve(
+  func approve(
     _ info: PromptWatcher.Inspection, session: PinVault.Session
   ) -> Approval {
     guard let rule = info.rule, let ruleEntry = rule.approval else { return .declined }
@@ -1832,7 +1847,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     return .approved
   }
 
-  private func report(_ error: Error) {
+  func report(_ error: Error) {
     if let la = error as? LAError {
       switch la.code {
       case .userCancel, .systemCancel, .appCancel, .userFallback:
@@ -1875,7 +1890,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var pin = ""
     while true {
-      guard alert.runModal() == .alertFirstButtonReturn else { return }
+      guard runModal(alert) == .alertFirstButtonReturn else { return }
       pin = first.stringValue
       let problem =
         pin != second.stringValue
@@ -1941,7 +1956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  private func makeAlert(_ title: String, _ text: String, buttons: [String] = []) -> NSAlert {
+  func makeAlert(_ title: String, _ text: String, buttons: [String] = []) -> NSAlert {
     let a = NSAlert()
     a.messageText = title
     a.informativeText = text
@@ -1950,26 +1965,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     return a
   }
 
-  private func confirm(_ title: String, _ text: String, action: String) -> Bool {
-    makeAlert(title, text, buttons: ["Cancel", action]).runModal() == .alertSecondButtonReturn
+  func confirm(_ title: String, _ text: String, action: String) -> Bool {
+    runModal(makeAlert(title, text, buttons: ["Cancel", action])) == .alertSecondButtonReturn
   }
 
   private static let nothingFilled = "Nothing was filled."
 
-  private func showAlert(_ title: String, error: Error, hint: String? = nil) {
+  func showAlert(_ title: String, error: Error, hint: String? = nil) {
     let suggestion = (error as? LocalizedError)?.recoverySuggestion
     showAlert(
       title,
       [error.localizedDescription, suggestion, hint].compactMap { $0 }.joined(separator: "\n\n"))
   }
 
-  private func showAlert(_ title: String, _ text: String) {
-    makeAlert(title, text).runModal()
+  func showAlert(_ title: String, _ text: String) {
+    _ = runModal(makeAlert(title, text))
   }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.setActivationPolicy(.accessory)
-app.run()
+/// Entry point called from the app target's `main.swift`.
+public enum TouchPINApp {
+  @MainActor public static func run() {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.setActivationPolicy(.accessory)
+    // NSApplication holds its delegate weakly.
+    withExtendedLifetime(delegate) { app.run() }
+  }
+}

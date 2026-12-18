@@ -1,39 +1,72 @@
 name: Release
 
 on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump
+        type: choice
+        options: [patch, minor, major]
+        default: patch
   push:
     tags: ["v*"]
+
+concurrency:
+  group: release
 
 permissions:
   contents: write
 
 jobs:
   release:
+    # Manual runs release main only; a tag push releases its commit.
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: xcode-27
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-tags: true
 
-      - name: Select newest Xcode 27
+      - name: Version
+        env:
+          BUMP: ${{ inputs.bump }}
         run: |
-          sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
-          xcodebuild -version
-          swift --version
-
-      - name: Test
-        run: make test
-
-      - name: Build
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            LATEST=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+            if [ -z "$LATEST" ]; then
+              VERSION=1.0.0
+            else
+              IFS=. read -r MAJOR MINOR PATCH <<< "${LATEST#v}"
+              case "$BUMP" in
+                major) VERSION="$((MAJOR + 1)).0.0" ;;
+                minor) VERSION="$MAJOR.$((MINOR + 1)).0" ;;
+                *)     VERSION="$MAJOR.$MINOR.$((PATCH + 1))" ;;
+              esac
+            fi
+          fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          make zip VERSION="$VERSION" BUILD="$GITHUB_RUN_NUMBER"
+          echo "Release $VERSION ($GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish release
+      - uses: ./.github/actions/build
+        with:
+          version: ${{ env.VERSION }}
+          build-number: ${{ github.run_number }}
+
+      - name: Zip
+        run: |
+          ditto -c -k --keepParent build/DerivedData/Build/Products/Release/TouchPIN.app \
+            "build/TouchPIN-$VERSION.zip"
+
+      # Creates the tag on manual runs.
+      - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "build/TouchPIN-$VERSION.zip" \
-            --title "TouchPIN $VERSION" --generate-notes
+          gh release create "v$VERSION" "build/TouchPIN-$VERSION.zip" \
+            --target "$GITHUB_SHA" --title "TouchPIN $VERSION" --generate-notes
 
       - name: Update cask
         run: |

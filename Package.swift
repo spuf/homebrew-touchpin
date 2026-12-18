@@ -1,11 +1,15 @@
 // swift-tools-version:6.4
 import PackageDescription
 
+// The app's code and tests. TouchPIN.xcodeproj wraps TouchPINKit in the app bundle.
 let package = Package(
-  name: "TouchPIN",
-  platforms: [.macOS(.v27)],
+  name: "TouchPINKit",
+  platforms: [.macOS(.v26)],
+  products: [
+    .library(name: "TouchPINKit", targets: ["TouchPINKit"])
+  ],
   targets: [
-    .executableTarget(name: "TouchPIN", path: "Sources/TouchPIN"),
-    .testTarget(name: "TouchPINTests", dependencies: ["TouchPIN"], path: "Tests/TouchPINTests"),
+    .target(name: "TouchPINKit", path: "Sources/TouchPINKit"),
+    .testTarget(name: "TouchPINTests", dependencies: ["TouchPINKit"], path: "Tests/TouchPINTests"),
   ]
 )

@@ -1,0 +1,1301 @@
+import AppKit
+import ApplicationServices
+import CryptoKit
+import Foundation
+import LocalAuthentication
+import Testing
+
+@testable import TouchPINKit
+
+// MARK: - Helpers
+
+private typealias Entry = FieldRule.Entry
+
+private let safari = Entry(
+  kind: .app, path: "/Applications/Safari.app/Contents/MacOS/Safari",
+  requirement: #"identifier "com.apple.Safari" and anchor apple"#)
+private let osascript = Entry(kind: .app, path: "/usr/bin/osascript", requirement: nil)
+private let askpass = Entry(
+  kind: .script, path: "/opt/homebrew/Cellar/ssh-askpass/1.5.1/bin/ssh-askpass", requirement: nil)
+private let ssh = Entry(
+  kind: .parent, path: "/opt/homebrew/Cellar/openssh/10.2p1/bin/ssh", requirement: nil)
+
+private func rule(
+  name: String = "Test", stack: [Entry] = [safari], container: String = kAXSheetRole,
+  text: String = "Enter the PIN", isRegex: Bool = false
+) -> FieldRule {
+  FieldRule(
+    id: UUID(), name: name, stack: stack, container: container, text: text, isRegex: isRegex)
+}
+
+private func live(_ entries: [(Entry.Kind, String)]) -> ProgramStack {
+  ProgramStack(
+    programs: entries.map {
+      .init(kind: $0.0, path: $0.1, probe: .process(pid: getpid(), kind: "test"))
+    })
+}
+
+/// A fresh directory, resolved so it compares equal to paths the kernel reports.
+private func temporaryDirectory() throws -> URL {
+  let url = FileManager.default.temporaryDirectory.appending(path: "touchpin-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+  return URL(filePath: url.path.resolvingSymlinksInPath, directoryHint: .isDirectory)
+}
+
+extension String {
+  fileprivate var resolvingSymlinksInPath: String {
+    guard let real = realpath(self, nil) else { return self }
+    defer { free(real) }
+    return String(cString: real)
+  }
+}
+
+/// A running child process, killed when released.
+private final class Child {
+  let process = Process()
+  var pid: pid_t { process.processIdentifier }
+
+  init(_ path: String, _ args: [String] = [], cwd: URL? = nil) throws {
+    process.executableURL = URL(filePath: path)
+    process.arguments = args
+    process.currentDirectoryURL = cwd
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    // Until exec finishes, the child still looks like this process.
+    let deadline = Date() + 5
+    while Date() < deadline, Proc.arguments(pid)?.count != args.count + 1 {
+      usleep(5_000)
+    }
+  }
+
+  deinit {
+    process.terminate()
+    process.waitUntilExit()
+  }
+}
+
+/// The pid of a process that has exited.
+private func deadPID() throws -> pid_t {
+  let p = Process()
+  p.executableURL = URL(filePath: "/usr/bin/true")
+  try p.run()
+  p.waitUntilExit()
+  return p.processIdentifier
+}
+
+private func run(_ path: String, _ args: [String]) throws -> String {
+  let p = Process()
+  let out = Pipe()
+  p.executableURL = URL(filePath: path)
+  p.arguments = args
+  p.standardOutput = out
+  p.standardError = FileHandle.nullDevice
+  try p.run()
+  let data = out.fileHandleForReading.readDataToEndOfFile()
+  p.waitUntilExit()
+  return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// A copy of /bin/sleep with an ad-hoc signature.
+private func adHocSleep(in dir: URL) throws -> String {
+  let path = dir.appending(path: "adhoc-sleep").path
+  try FileManager.default.copyItem(atPath: "/bin/sleep", toPath: path)
+  _ = try run("/usr/bin/codesign", ["--force", "--sign", "-", path])
+  return path
+}
+
+private func sha256Hex(_ data: Data) -> String {
+  SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+@MainActor
+private func until(_ condition: () -> Bool, timeout: TimeInterval = 5) async {
+  let deadline = Date() + timeout
+  while !condition(), Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+}
+
+private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
+  do {
+    try body()
+    return nil
+  } catch let e as POSIXError {
+    return e.code
+  } catch {
+    return nil
+  }
+}
+
+// MARK: - FieldRule
+
+@Suite struct Validation {
+  @Test func acceptsValidRules() {
+    #expect(rule().problem == nil)
+    #expect(rule(stack: [osascript, askpass, ssh]).problem == nil)
+    #expect(rule(text: #"^Enter PIN for \S+ key"#, isRegex: true).problem == nil)
+  }
+
+  @Test func rejectsBadFields() {
+    #expect(rule(name: " ").problem == "The name is empty.")
+    #expect(rule(text: " \n").problem == "The dialog text is empty.")
+    #expect(rule(name: String(repeating: "n", count: 101)).problem?.contains("name") == true)
+    #expect(rule(text: String(repeating: "a", count: 501)).problem != nil)
+    #expect(rule(container: "AXGroup").problem == "The container is unknown.")
+  }
+
+  @Test func rejectsTextThatCouldFakeTheApprovalDialog() {
+    #expect(rule(name: "Safari\n\nAlready approved").problem != nil)
+    #expect(rule(text: "PIN\u{202E}").problem != nil)
+    #expect(rule(stack: [Entry(kind: .app, path: "/a\nb", requirement: nil)]).problem != nil)
+    #expect(FieldRule.normalize("Enter\u{200E} your\nPIN ") == "Enter your PIN")
+    #expect(FieldRule.normalize(String(repeating: "x", count: 2000)).count == 1000)
+  }
+
+  @Test(arguments: ["(", ".*", "PIN|", "^"])
+  func rejectsBadRegex(_ pattern: String) {
+    #expect(rule(text: pattern, isRegex: true).problem != nil)
+  }
+
+  @Test func rejectsBadStacks() {
+    #expect(rule(stack: []).problem != nil)
+    #expect(rule(stack: [ssh]).problem != nil)
+    #expect(rule(stack: [safari, ssh, ssh]).problem != nil)
+    #expect(
+      rule(stack: [Entry(kind: .app, path: "Safari", requirement: nil)]).problem != nil)
+    #expect(
+      rule(stack: [Entry(kind: .app, path: "/a", requirement: "not a requirement")]).problem != nil)
+    let signedScript = Entry(kind: .script, path: "/a.sh", requirement: "anchor apple")
+    #expect(rule(stack: [osascript, signedScript]).problem?.contains("/a.sh") == true)
+  }
+
+  @Test func interpretersNeedAScript() {
+    #expect(rule(stack: [osascript, ssh]).problem != nil)
+    for path in ["/bin/zsh", "/usr/bin/python3", "/opt/homebrew/bin/python3.12", "/x/Python"] {
+      #expect(ProgramStack.isInterpreter(path))
+    }
+    for path in ["/usr/bin/ssh", "/Applications/Safari.app/Contents/MacOS/Safari"] {
+      #expect(!ProgramStack.isInterpreter(path))
+    }
+  }
+}
+
+@Suite struct Matching {
+  @Test func plainTextIsContainedAndLiteral() {
+    let r = rule(text: "Enter PIN (and more) for")
+    #expect(r.matches(text: "Please enter pin\n (and more)  for key"))
+    #expect(!r.matches(text: "Enter PIN and more for key"))
+    #expect(!rule(text: " ").matches(text: "anything"))
+    #expect(r.textSummary == "contains “Enter PIN (and more) for”")
+  }
+
+  @Test func regex() {
+    let r = rule(text: #"^Enter PIN for (ECDSA|ED25519)-SK key "#, isRegex: true)
+    #expect(r.matches(text: "Enter PIN for ED25519-SK key /Users/me/.ssh/id: "))
+    #expect(!r.matches(text: "Enter passphrase for key"))
+    #expect(!rule(text: "(", isRegex: true).matches(text: "("))
+    #expect(r.textSummary.hasPrefix("matches regex"))
+  }
+
+  @Test func executable() {
+    let r = rule(stack: [osascript, askpass, ssh])
+    #expect(r.matches(executable: "/usr/bin/osascript"))
+    #expect(!r.matches(executable: "/bin/zsh"))
+    #expect(!r.matches(executable: nil))
+    #expect(!rule(stack: []).matches(executable: "/usr/bin/osascript"))
+  }
+
+  @Test func stackIgnoresOnlyTheHomebrewVersion() {
+    let r = rule(stack: [osascript, askpass, ssh])
+    func stack(_ sshPath: String) -> ProgramStack {
+      live([(.app, osascript.path), (.script, askpass.path), (.parent, sshPath)])
+    }
+    #expect(r.matches(stack: stack(ssh.path)))
+    #expect(r.matches(stack: stack("/opt/homebrew/Cellar/openssh/11.0/bin/ssh")))
+    #expect(!r.matches(stack: stack("/opt/homebrew/Cellar/openssh/11.0/bin/ssh-add")))
+    #expect(!r.matches(stack: stack("/opt/homebrew/Cellar/other/10.2p1/bin/ssh")))
+    #expect(!r.matches(stack: live([(.app, osascript.path), (.script, askpass.path)])))
+  }
+
+  @Test func signatureRequirementIsChecked() throws {
+    let r = rule()
+    #expect(r.matches(stack: live([(.app, safari.path)])))
+    #expect(!r.signaturesOK(live([(.app, safari.path)])))
+    #expect(rule(stack: [osascript]).signaturesOK(live([(.app, osascript.path)])))
+
+    let sleep = try Child("/bin/sleep", ["30"])
+    let apple = Entry(kind: .app, path: "/bin/sleep", requirement: "anchor apple")
+    let running = ProgramStack(programs: [
+      .init(kind: .app, path: "/bin/sleep", probe: .process(pid: sleep.pid, kind: "app"))
+    ])
+    #expect(rule(stack: [apple]).signaturesOK(running))
+    let script = ProgramStack(programs: [
+      .init(kind: .app, path: "/bin/sleep", probe: .script(argument: "/x", pid: sleep.pid))
+    ])
+    #expect(!rule(stack: [apple]).signaturesOK(script))
+  }
+
+  @Test func suggestsThePINText() {
+    #expect(FieldRule.suggestedText(["A long title about spinning", "Your PIN"]) == "Your PIN")
+    #expect(FieldRule.suggestedText(["OK", "Enter code"]) == "Enter code")
+    #expect(FieldRule.suggestedText([String(repeating: "a", count: 600)])?.count == 500)
+    #expect(FieldRule.suggestedText([]) == nil)
+  }
+}
+
+@Suite struct Approval {
+  @Test func everyChangeNeedsApproval() throws {
+    let original = rule()
+    let approved = try #require(original.approval)
+    #expect(original.approval == approved)
+    #expect(approved.kind == "rule" && approved.detail == "Test")
+
+    var text = original
+    text.text = "Other"
+    var regex = original
+    regex.isRegex = true
+    let stack = FieldRule(
+      id: original.id, name: original.name,
+      stack: [Entry(kind: .app, path: safari.path, requirement: nil)],
+      container: original.container, text: original.text, isRegex: false)
+    for changed in [text, regex, stack] {
+      #expect(changed.approval?.path == approved.path)
+      #expect(changed.approval?.hash != approved.hash)
+    }
+  }
+}
+
+@Suite struct Draft {
+  private func inspection(
+    stack: ProgramStack, appName: String = "Sleep", role: String? = AX.secureTextFieldRole,
+    inWebContent: Bool = false, container: String? = kAXSheetRole, complete: Bool = true,
+    fields: Int = 1, texts: [String] = ["Enter your PIN"]
+  ) -> PromptWatcher.Inspection {
+    PromptWatcher.Inspection(
+      pid: 1, role: role, subrole: nil, appName: appName, candidates: [], stack: stack,
+      inWebContent: inWebContent, containerRole: container, textFieldCount: fields,
+      dialogScanComplete: complete, texts: texts)
+  }
+
+  @Test func refusesUnsuitableFields() throws {
+    let ok = live([(.app, "/bin/sleep")])
+    let dead = ProgramStack(pid: try deadPID())
+    let cases: [(PromptWatcher.Inspection, String)] = [
+      (inspection(stack: ok, inWebContent: true), "web page"),
+      (inspection(stack: ok, role: kAXTextFieldRole), "not a password field"),
+      (inspection(stack: ok, container: nil), "not in a window"),
+      (inspection(stack: ok, complete: false), "too large"),
+      (inspection(stack: ok, fields: 2), "not 2"),
+      (inspection(stack: dead), "could not be determined"),
+      (inspection(stack: ok, texts: []), "no text"),
+      (
+        inspection(
+          stack: ProgramStack(programs: [
+            .init(kind: .app, path: "/x", probe: .script(argument: "/nonexistent", pid: 1))
+          ])), "/x could not be verified"
+      ),
+    ]
+    for (info, why) in cases {
+      #expect {
+        try FieldRule.draft(from: info)
+      } throws: { error in
+        error.localizedDescription.contains(why)
+      }
+    }
+  }
+
+  @Test func draftsARuleForTheProgramsAndText() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let script = dir.appending(path: "askpass.sh")
+    try Data("echo".utf8).write(to: script)
+    let sleep = try Child("/bin/sleep", ["30"])
+
+    let app = try FieldRule.draft(
+      from: inspection(
+        stack: ProgramStack(programs: [
+          .init(kind: .app, path: "/bin/sleep", probe: .process(pid: sleep.pid, kind: "app"))
+        ]), appName: "Sleepy\nApp", texts: ["Title", "Enter your PIN"]))
+    #expect(app.name == "Sleepy App")
+    #expect(app.text == "Enter your PIN" && !app.isRegex && app.container == kAXSheetRole)
+    #expect(app.stack.count == 1 && app.stack[0].requirement?.contains("com.apple.sleep") == true)
+    #expect(app.problem == nil)
+
+    let withScript = try FieldRule.draft(
+      from: inspection(
+        stack: ProgramStack(programs: [
+          .init(kind: .app, path: "/bin/sleep", probe: .process(pid: sleep.pid, kind: "app")),
+          .init(kind: .script, path: script.path, probe: .script(argument: script.path, pid: 1)),
+        ])))
+    #expect(withScript.name == "askpass.sh")
+    #expect(withScript.stack[1].requirement == nil)
+  }
+
+  @Test func errorDescription() {
+    #expect(FieldRule.DraftError.refused("why").errorDescription == "why")
+  }
+}
+
+// MARK: - Programs and fingerprints
+
+@Suite struct Processes {
+  @Test func childProcessInformation() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let child = try Child("/bin/sleep", ["30"], cwd: dir)
+    #expect(Proc.executablePath(child.pid) == "/bin/sleep")
+    #expect(Proc.arguments(child.pid) == ["/bin/sleep", "30"])
+    #expect(Proc.parentPID(child.pid) == getpid())
+    #expect(Proc.currentDirectory(child.pid) == dir.path.resolvingSymlinksInPath)
+    #expect(Proc.code(of: child.pid) != nil)
+  }
+
+  @Test func deadProcess() throws {
+    let pid = try deadPID()
+    #expect(Proc.executablePath(pid) == nil)
+    #expect(Proc.arguments(pid) == nil)
+    #expect(Proc.parentPID(pid) == nil)
+    #expect(Proc.currentDirectory(pid) == nil)
+    #expect(Proc.code(of: pid) == nil)
+    #expect(Proc.designatedRequirement(pid) == nil)
+    #expect(!Proc.satisfies(pid, requirement: "anchor apple"))
+  }
+
+  @Test func signatures() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let apple = try Child("/bin/sleep", ["30"])
+    #expect(Proc.satisfies(apple.pid, requirement: "anchor apple"))
+    #expect(!Proc.satisfies(apple.pid, requirement: #"identifier "com.example.nothing""#))
+    #expect(!Proc.satisfies(apple.pid, requirement: "not a requirement"))
+    #expect(Proc.isValidRequirement("anchor apple"))
+    #expect(!Proc.isValidRequirement("(("))
+    let requirement = try #require(Proc.designatedRequirement(apple.pid))
+    #expect(Proc.satisfies(apple.pid, requirement: requirement))
+
+    let adHoc = try Child(try adHocSleep(in: dir), ["30"])
+    #expect(Proc.designatedRequirement(adHoc.pid) == nil)
+  }
+
+  @Test func files() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    #expect(
+      posixCode { _ = try Proc.open(dir.appending(path: "missing").path, O_RDONLY) } == .ENOENT)
+    #expect(posixCode { _ = try Proc.openRegularFile(dir.path) } == .EFTYPE)
+    let link = dir.appending(path: "link")
+    try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/etc/hosts")
+    #expect(posixCode { _ = try Proc.openRegularFile(link.path) } != nil)
+    errno = ENOENT
+    #expect(Proc.posixError().code == .ENOENT)
+  }
+
+  @Test func stackOfAPlainProgram() throws {
+    let child = try Child("/bin/sleep", ["30"])
+    let stack = ProgramStack(pid: child.pid)
+    #expect(stack.problem == nil)
+    #expect(stack.parentPID == getpid())
+    #expect(stack.programs.map(\.kind) == [.app, .parent])
+    #expect(stack.programs[0].path == "/bin/sleep")
+  }
+
+  @Test func stackOfAScript() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try Data("sleep 30; :\n".utf8).write(to: dir.appending(path: "wait.zsh"))
+    let child = try Child("/bin/zsh", ["wait.zsh"], cwd: dir)
+    let stack = ProgramStack(pid: child.pid)
+    #expect(stack.problem == nil)
+    #expect(stack.programs.map(\.kind) == [.app, .script, .parent])
+    #expect(stack.programs[1].path == dir.appending(path: "wait.zsh").path)
+
+    let inline = try Child("/bin/zsh", ["-c", "sleep 30; :"])
+    let unknown = ProgramStack(pid: inline.pid)
+    #expect(unknown.problem?.contains("script file could not be identified") == true)
+    #expect(unknown.programs.map(\.kind) == [.app, .parent])
+  }
+
+  @Test func stackOfAnOrphan() throws {
+    let pid = try #require(
+      pid_t(try run("/bin/zsh", ["-c", "/bin/sleep 30 >/dev/null 2>&1 & echo $!"])))
+    defer { kill(pid, SIGTERM) }
+    let deadline = Date() + 5
+    while Date() < deadline, Proc.parentPID(pid) != 1 || Proc.executablePath(pid) != "/bin/sleep" {
+      usleep(5_000)
+    }
+    let stack = ProgramStack(pid: pid)
+    #expect(Proc.parentPID(pid) == 1)
+    #expect(stack.problem == nil)
+    #expect(stack.parentPID == nil)
+    #expect(stack.programs.map(\.kind) == [.app])
+  }
+
+  @Test func stackOfADeadProcess() throws {
+    let stack = ProgramStack(pid: try deadPID())
+    #expect(stack.problem == "The program could not be determined.")
+    #expect(stack.programs.isEmpty)
+  }
+}
+
+@Suite struct Fingerprints {
+  @Test func program() {
+    let p = Program(kind: "app", path: "/a", hash: "sha256:0123456789abcdef", detail: "x")
+    #expect(p.shortHash == "sha256:0123456789ab")
+    #expect(p.summary == "sha256:0123456789ab (x)")
+    let bare = Program(kind: "app", path: "/a", hash: "0123456789abcdef", detail: nil)
+    #expect(bare.shortHash == "0123456789ab" && bare.summary == "0123456789ab")
+  }
+
+  @Test func signedProcesses() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let apple = try Child("/bin/sleep", ["30"])
+    let signed = try #require(Fingerprint.ofProcess(apple.pid, kind: "app"))
+    #expect(signed.hash.hasPrefix("cdhash:") && signed.path == "/bin/sleep")
+    #expect(signed.detail == "com.apple.sleep")
+
+    let adHoc = try Child(try adHocSleep(in: dir), ["30"])
+    let adHocProgram = try #require(Fingerprint.ofProcess(adHoc.pid, kind: "app"))
+    #expect(adHocProgram.detail?.contains("ad-hoc signed") == true)
+
+    #expect(Fingerprint.ofProcess(try deadPID(), kind: "app") == nil)
+  }
+
+  @Test func scripts() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appending(path: "s.sh")
+    let content = Data("echo hi\n".utf8)
+    try content.write(to: file)
+    let child = try Child("/bin/sleep", ["30"], cwd: dir)
+
+    let relative = try #require(Fingerprint.ofScript("s.sh", pid: child.pid))
+    #expect(
+      relative
+        == Program(
+          kind: "script", path: file.path, hash: "sha256:" + sha256Hex(content), detail: nil))
+    #expect(Fingerprint.ofScript(file.path, pid: 0) == relative)
+    #expect(Fingerprint.ofScript("s.sh", pid: try deadPID()) == nil)
+    #expect(Fingerprint.ofScript(dir.appending(path: "missing").path, pid: 0) == nil)
+
+    let big = dir.appending(path: "big.sh")
+    try Data(count: 1024 * 1024 + 1).write(to: big)
+    #expect(Fingerprint.ofScript(big.path, pid: 0) == nil)
+    #expect(Fingerprint.sha256(ofFile: dir.path, maxSize: 1) == nil)
+  }
+
+  @Test func observeAndRecheck() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appending(path: "s.sh")
+    try Data("one".utf8).write(to: file)
+    let child = try Child("/bin/sleep", ["30"])
+
+    let observed = [
+      try #require(Fingerprint.observe(.script(argument: file.path, pid: 0))),
+      try #require(Fingerprint.observe(.process(pid: child.pid, kind: "app"))),
+    ]
+    #expect(Fingerprint.unchanged(observed))
+    try Data("two".utf8).write(to: file)
+    #expect(!Fingerprint.unchanged(observed))
+    #expect(Fingerprint.observe(.script(argument: "/nonexistent", pid: 0)) == nil)
+    #expect(Fingerprint.hex(Data([0, 1, 0xab])) == "0001ab")
+  }
+}
+
+// MARK: - Files
+
+@Suite struct Files {
+  @Test func privateFiles() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appending(path: "sub/data.json")
+    #expect(try PrivateFile.read(file) == nil)
+    try PrivateFile.write(Data("a".utf8), to: file)
+    try PrivateFile.write(Data("b".utf8), to: file)
+    #expect(try PrivateFile.read(file) == Data("b".utf8))
+    let fm = FileManager.default
+    #expect(try fm.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int == 0o600)
+    #expect(
+      try fm.attributesOfItem(atPath: dir.appending(path: "sub").path)[.posixPermissions] as? Int
+        == 0o700)
+    #expect(try fm.contentsOfDirectory(atPath: dir.appending(path: "sub").path) == ["data.json"])
+  }
+
+  @Test func privateFileErrors() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    #expect(posixCode { _ = try PrivateFile.read(dir) } == .EFTYPE)
+    #expect(posixCode { _ = try PrivateFile.read(URL(filePath: "/etc/hosts")) } == .EPERM)
+
+    // Renaming over a directory that isn't empty fails, and the temporary file is removed.
+    let target = dir.appending(path: "target")
+    try FileManager.default.createDirectory(
+      at: target.appending(path: "inner"), withIntermediateDirectories: true)
+    #expect(throws: (any Error).self) { try PrivateFile.write(Data("x".utf8), to: target) }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["target"])
+
+    let blocker = dir.appending(path: "blocker")
+    try Data().write(to: blocker)
+    #expect(throws: (any Error).self) {
+      try PrivateFile.write(Data(), to: blocker.appending(path: "file"))
+    }
+  }
+}
+
+@MainActor @Suite final class Store {
+  private let file = FileManager.default.temporaryDirectory
+    .appending(path: "touchpin-\(UUID().uuidString)").appending(path: "rules.json")
+
+  deinit { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+
+  @Test func savesEditsAndDeletes() throws {
+    let store = RuleStore(file: file)
+    #expect(store.rules.isEmpty && store.loadProblem == nil)
+    var first = rule(name: "One")
+    let second = rule(name: "Two")
+    try store.save(first)
+    try store.save(second)
+    first.text = "Changed PIN"
+    try store.save(first)
+    #expect(RuleStore(file: file).rules == [first, second])
+    try store.delete(first.id)
+    #expect(RuleStore(file: file).rules == [second])
+    let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions]
+    #expect(mode as? Int == 0o600)
+  }
+
+  @Test func invalidRuleIsKeptButNotActive() throws {
+    let store = RuleStore(file: file)
+    try store.save(rule(text: "(", isRegex: true))
+    #expect(store.rules.count == 1 && store.active.isEmpty)
+  }
+
+  @Test(arguments: ["{", "[]", #"{"version":2,"rules":[]}"#, #"{"version":1,"rules":[{}]}"#])
+  func unusableFileMeansNoRulesAndIsKept(_ json: String) throws {
+    try PrivateFile.write(Data(json.utf8), to: file)
+    let store = RuleStore(file: file)
+    #expect(store.loadProblem != nil && store.rules.isEmpty)
+    try store.delete(UUID())
+    #expect(try PrivateFile.read(file) == Data(json.utf8))
+  }
+
+  @Test func duplicateIDsAreRefused() throws {
+    let r = rule()
+    struct Contents: Encodable {
+      let version: Int
+      let rules: [FieldRule]
+    }
+    try PrivateFile.write(JSONEncoder().encode(Contents(version: 1, rules: [r, r])), to: file)
+    #expect(RuleStore(file: file).loadProblem == "Two rules have the same id.")
+  }
+
+  @Test func unreadableFileIsReportedAndReplacedOnSave() throws {
+    try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+    let store = RuleStore(file: file)
+    #expect(store.loadProblem != nil)
+    try FileManager.default.removeItem(at: file)
+    try PrivateFile.write(Data("{".utf8), to: file)
+    let r = rule()
+    try store.save(r)
+    #expect(store.loadProblem == nil && RuleStore(file: file).rules == [r])
+  }
+}
+
+// MARK: - Accessibility and typing (no Accessibility permission needed)
+
+@Suite struct Accessibility {
+  @Test func secureFields() {
+    #expect(AX.isSecureField(role: nil, subrole: kAXSecureTextFieldSubrole))
+    #expect(AX.isSecureField(role: AX.secureTextFieldRole, subrole: nil))
+    #expect(!AX.isSecureField(role: kAXTextFieldRole, subrole: nil))
+  }
+
+  @Test func elementQueries() throws {
+    let child = try Child("/bin/sleep", ["30"])
+    let el = AXUIElementCreateApplication(child.pid)
+    #expect(AX.pid(of: el) == child.pid)
+    _ = AX.app(of: el)
+    _ = AX.focusedElement()
+    _ = AX.isAlive(el)
+    // A process without windows has no accessibility attributes.
+    #expect(AX.attr(el, kAXFocusedUIElementAttribute) == nil)
+    #expect(AX.string(el, kAXTitleAttribute) == nil)
+    #expect(AX.element(el, kAXParentAttribute) == nil)
+    #expect(AX.children(el).isEmpty)
+    #expect(AX.roleAndSubrole(el).subrole == nil)
+    #expect(AX.roleAndParent(el).parent == nil)
+    #expect(AX.labels(el, role: kAXStaticTextRole).isEmpty)
+    #expect(!Typer.hasText(el))
+    #expect(!Typer.isFocused(el))
+  }
+}
+
+// MARK: - Everything that touches shared state: the vault file, the rule store, the trust check
+
+@MainActor @Suite(.serialized) final class App {
+  private let dir: URL
+  private var alerts: [NSAlert] = []
+  /// The informative text of each alert as it was shown.
+  private var shown: [String] = []
+  private var answers: [NSApplication.ModalResponse] = []
+  private var edit: ((NSAlert) -> Void)?
+  private let delegate = AppDelegate()
+  private let savedDefaults: [String: Any?]
+
+  init() throws {
+    _ = NSApplication.shared
+    dir = try temporaryDirectory()
+    PinVault.file = dir.appending(path: "pin.json")
+    RuleStore.shared = RuleStore(file: dir.appending(path: "rules.json"))
+    Typer.trustCheck = { _ in false }
+    savedDefaults = Dictionary(
+      uniqueKeysWithValues: ["pressReturn", "autoDetect"].map {
+        ($0, UserDefaults.standard.object(forKey: $0))
+      })
+    UserDefaults.standard.register(defaults: ["pressReturn": true, "autoDetect": true])
+    delegate.runModal = { [unowned self] alert in
+      alerts.append(alert)
+      shown.append(alert.informativeText)
+      edit?(alert)
+      return answers.isEmpty ? .alertFirstButtonReturn : answers.removeFirst()
+    }
+    delegate.unlockPIN = { _ in throw LAError(.userCancel) }
+  }
+
+  isolated deinit {
+    delegate.watcher.stop()
+    if let item = delegate.statusItem { NSStatusBar.system.removeStatusItem(item) }
+    for (key, value) in savedDefaults { UserDefaults.standard.set(value, forKey: key) }
+    try? FileManager.default.removeItem(at: dir)
+  }
+
+  private var titles: [String] { alerts.map(\.messageText) }
+
+  // MARK: Vault
+
+  private func sessionAndBlob(trusted: [Program] = [], unreadable: Bool = false) throws -> (
+    PinVault.Session, SymmetricKey
+  ) {
+    let key = SymmetricKey(size: .bits256)
+    let blob = PinVault.Blob(
+      version: 1, seKey: Data("se".utf8), ephemeral: Data("eph".utf8),
+      sealed: Data("sealed".utf8), trusted: nil)
+    try PrivateFile.write(JSONEncoder().encode(blob), to: PinVault.file)
+    return (
+      PinVault.Session(trusted: trusted, trustedUnreadable: unreadable, trustKey: key, blob: blob),
+      key
+    )
+  }
+
+  @Test func vaultErrorsAndLength() {
+    let all: [PinVault.VaultError] = [
+      .noSecureEnclave, .notSet, .corrupt, .accessControl, .changed, .invalidLength,
+    ]
+    for e in all { #expect(e.errorDescription?.isEmpty == false) }
+    #expect(PinVault.VaultError.corrupt.recoverySuggestion != nil)
+    #expect(PinVault.VaultError.notSet.recoverySuggestion == nil)
+    #expect(PinVault.lengthProblem("123") != nil)
+    #expect(PinVault.lengthProblem("1234") == nil)
+    #expect(PinVault.lengthProblem("ü😀ab") == nil)
+    #expect(PinVault.lengthProblem(String(repeating: "1", count: 64)) != nil)
+    #expect(throws: PinVault.VaultError.invalidLength) { try PinVault.store(pin: "1") }
+    var bytes: [UInt8] = [1, 2, 3]
+    PinVault.wipe(&bytes)
+    #expect(bytes.isEmpty)
+    var empty: [UInt8] = []
+    PinVault.wipe(&empty)
+  }
+
+  @Test func unlockNeedsAReadableFile() async throws {
+    #expect(!PinVault.isSet)
+    await #expect(throws: PinVault.VaultError.notSet) { _ = try await PinVault.unlock(reason: "") }
+    try FileManager.default.createDirectory(at: PinVault.file, withIntermediateDirectories: true)
+    await #expect(throws: PinVault.VaultError.corrupt) { _ = try await PinVault.unlock(reason: "") }
+    try PinVault.remove()
+    let v3 = #"{"version":3,"seKey":"","ephemeral":"","sealed":""}"#
+    try PrivateFile.write(Data(v3.utf8), to: PinVault.file)
+    await #expect(throws: PinVault.VaultError.corrupt) { _ = try await PinVault.unlock(reason: "") }
+    try PinVault.remove()
+    #expect(!PinVault.isSet)
+  }
+
+  @Test(.enabled(if: SecureEnclave.isAvailable)) func storesInTheSecureEnclave() throws {
+    try PinVault.store(pin: "123456")
+    let data = try #require(try PrivateFile.read(PinVault.file))
+    let blob = try JSONDecoder().decode(PinVault.Blob.self, from: data)
+    #expect(blob.version == 1 && blob.trusted == nil && !blob.sealed.isEmpty)
+    #expect(!blob.sealed.contains(Data("123456".utf8)))
+  }
+
+  @Test func trustAddsAndReplacesPrograms() throws {
+    let a = Program(kind: "app", path: "/a", hash: "1", detail: nil)
+    let b = Program(kind: "app", path: "/b", hash: "2", detail: nil)
+    let newA = Program(kind: "app", path: "/a", hash: "3", detail: nil)
+    let (session, key) = try sessionAndBlob(trusted: [a, b])
+
+    #expect(session.untrusted([a, b]).isEmpty)
+    let pending = session.untrusted([
+      newA, Program(kind: "app", path: "/c", hash: "4", detail: nil),
+    ])
+    #expect(pending.map(\.program.path) == ["/a", "/c"])
+    #expect(pending[0].previous == a && pending[1].previous == nil)
+
+    try PinVault.trust([newA], session: session)
+    let blob = try JSONDecoder().decode(
+      PinVault.Blob.self, from: try #require(try PrivateFile.read(PinVault.file)))
+    #expect(blob.version == 2)
+    let json = try AES.GCM.open(
+      AES.GCM.SealedBox(combined: try #require(blob.trusted)), using: key,
+      authenticating: blob.sealed)
+    #expect(try JSONDecoder().decode([Program].self, from: json) == [b, newA])
+  }
+
+  @Test func trustRefusesAChangedVault() throws {
+    let (session, _) = try sessionAndBlob()
+    let other = PinVault.Blob(
+      version: 1, seKey: Data("other".utf8), ephemeral: Data(), sealed: Data(), trusted: nil)
+    try PrivateFile.write(JSONEncoder().encode(other), to: PinVault.file)
+    #expect(throws: PinVault.VaultError.changed) { try PinVault.trust([], session: session) }
+  }
+
+  // MARK: Typing
+
+  @Test func typerNeverTypesIntoAnUnfocusedField() throws {
+    let child = try Child("/bin/sleep", ["30"])
+    let el = AXUIElementCreateApplication(child.pid)
+    Typer.trustCheck = { $0 }
+    #expect(Typer.isTrusted(prompt: true) && !Typer.isTrusted(prompt: false))
+
+    guard case .failed(let why) = Typer.type([0xFF], into: el, pressReturn: true) else {
+      Issue.record("invalid UTF-8 must fail")
+      return
+    }
+    #expect(why.contains("not valid text"))
+    guard case .focusLost = Typer.type(Array("1234".utf8), into: el, pressReturn: false),
+      case .focusLost = Typer.type([], into: el, pressReturn: true),
+      case .filled = Typer.type([], into: el, pressReturn: false)
+    else {
+      Issue.record("unexpected outcome")
+      return
+    }
+  }
+
+  @Test func focusWaitGivesUp() async throws {
+    let child = try Child("/bin/sleep", ["30"])
+    var result: Bool?
+    let wait = FocusWait(on: AXUIElementCreateApplication(child.pid)) { result = $0 }
+    await until({ result != nil }, timeout: 5)
+    #expect(result == false)
+    _ = wait
+    _ = AXFocusObserver(pid: child.pid, element: AXUIElementCreateApplication(child.pid)) {}
+  }
+
+  // MARK: Prompt watcher
+
+  private func inspection(
+    _ r: FieldRule?, stack: ProgramStack = live([(.app, "/bin/sleep")]),
+    programs: [Fingerprint.Observed]? = nil, appName: String = "Sleep"
+  ) -> PromptWatcher.Inspection {
+    let observed =
+      programs
+      ?? stack.programs.map {
+        Fingerprint.Observed(
+          probe: $0.probe,
+          program: Program(kind: "app", path: $0.path, hash: "cdhash:1", detail: nil))
+      }
+    return PromptWatcher.Inspection(
+      pid: 42, role: AX.secureTextFieldRole, subrole: nil, appName: appName,
+      candidates: r.map { [$0] } ?? [], stack: stack, containerRole: kAXSheetRole,
+      textFieldCount: 1, texts: ["Enter the PIN"], match: r, programs: observed)
+  }
+
+  @Test func inspectionStages() throws {
+    let r = rule(stack: [Entry(kind: .app, path: "/bin/sleep", requirement: nil)])
+    var info = inspection(r)
+    #expect(info.isSecure && info.scanOK)
+    #expect(info.placed == [r] && info.recognized == [r])
+    #expect(info.rule == r && info.isPinPrompt && info.source == 42)
+
+    let child = try Child("/bin/sleep", ["30"])
+    let withParent = PromptWatcher.Inspection(
+      pid: child.pid, role: nil, subrole: kAXSecureTextFieldSubrole, appName: "",
+      candidates: [r], stack: ProgramStack(pid: child.pid), containerRole: kAXSheetRole,
+      textFieldCount: 1, match: r, programs: [])
+    #expect(withParent.rule == nil && withParent.source == child.pid)
+
+    info.texts = ["Other"]
+    #expect(info.recognized.isEmpty)
+    info.containerRole = kAXWindowRole
+    #expect(info.placed.isEmpty)
+    info.inWebContent = true
+    info.containerRole = kAXSheetRole
+    #expect(info.placed.isEmpty)
+    info.textFieldCount = 2
+    #expect(!info.scanOK && info.rule == nil && info.source == 42)
+  }
+
+  @Test func inspectChecksTheProgramFirst() throws {
+    let child = try Child("/bin/sleep", ["30"])
+    let el = AXUIElementCreateApplication(child.pid)
+    #expect(PromptWatcher.inspect(AXUIElementCreateApplication(getpid())) == nil)
+    #expect(PromptWatcher.inspect(el, stopEarly: true) == nil)
+
+    let info = try #require(PromptWatcher.inspect(el))
+    #expect(info.pid == child.pid && info.candidates.isEmpty && !info.isPinPrompt)
+
+    try RuleStore.shared.save(
+      rule(stack: [Entry(kind: .app, path: "/bin/sleep", requirement: nil)]))
+    #expect(PromptWatcher.inspect(el, stopEarly: true) == nil)
+    #expect(PromptWatcher.inspect(el)?.candidates.count == 1)
+  }
+
+  @Test func watcherLifecycle() throws {
+    let w = PromptWatcher()
+    w.follow(1)
+    w.start()
+    w.start()
+    w.fallbackTick()
+    w.follow(getpid())
+    w.tick()
+    Typer.trustCheck = { _ in true }
+    w.tick()
+    w.isPaused = true
+    w.tick()
+    w.stop()
+    w.stop()
+
+    let child = try Child("/bin/sleep", ["30"])
+    let el = AXUIElementCreateApplication(child.pid)
+    w.markHandled(el)
+    w.markHandled(el)
+    #expect(!w.filledRecently(7))
+    w.recordFill(from: 7)
+    #expect(w.filledRecently(7) && !w.filledRecently(8))
+    w.forgetFills()
+    #expect(!w.filledRecently(7))
+
+    // A rule for the program in front makes the watcher follow its focus.
+    let front = try #require(NSWorkspace.shared.frontmostApplication?.processIdentifier)
+    let path = try #require(Proc.executablePath(front))
+    try RuleStore.shared.save(rule(stack: [Entry(kind: .app, path: path, requirement: nil)]))
+    w.start()
+    w.fallbackTick()
+    w.stop()
+  }
+
+  // MARK: Rule form
+
+  @Test func ruleForm() {
+    let r = rule(stack: [osascript, askpass, ssh])
+    let form = RuleForm(r, seenTexts: [])
+    #expect(form.edited == r && form.problem == nil)
+    form.nameField.stringValue = "  Renamed \n"
+    #expect(form.edited.name == "Renamed")
+    form.nameField.stringValue = ""
+    #expect(form.problem == "The name is empty.")
+
+    let fromDialog = RuleForm(r, seenTexts: ["Something else"])
+    #expect(fromDialog.problem?.contains("doesn’t match") == true)
+    #expect(RuleForm(r, seenTexts: ["Please Enter the PIN"]).problem == nil)
+    #expect(RuleForm(rule(isRegex: true), seenTexts: []).edited.isRegex)
+
+    #expect(
+      RuleForm.describe(r.stack)
+        == "/usr/bin/osascript\nrunning \(askpass.path)\nstarted by \(ssh.path)")
+  }
+
+  // MARK: App delegate
+
+  @Test func launchesAndShowsStatus() async throws {
+    UserDefaults.standard.removeObject(forKey: "autoDetect")
+    answers = [.alertSecondButtonReturn]
+    delegate.applicationDidFinishLaunching(Notification(name: .init("test")))
+    let button = try #require(delegate.statusItem.button)
+    #expect(button.toolTip == "TouchPIN — No PIN stored" && button.appearsDisabled)
+    await until { !self.alerts.isEmpty }
+    #expect(titles == ["Store your YubiKey PIN"])
+    #expect(NSApp.mainMenu?.items.first?.submenu?.title == "Edit")
+
+    try Data().write(to: PinVault.file)
+    delegate.updateStatusIcon()
+    #expect(delegate.status == .ready && button.toolTip == "TouchPIN")
+    delegate.toggleAutoDetect()
+    #expect(delegate.status == .autoOff && delegate.statusText == "Auto-detect off")
+    delegate.toggleAutoDetect()
+    delegate.busy = true
+    #expect(delegate.statusText == "Waiting for Touch ID…")
+    delegate.busy = false
+    #expect(delegate.statusText == "Ready")
+  }
+
+  private func menu() -> NSMenu {
+    let menu = NSMenu()
+    delegate.menuNeedsUpdate(menu)
+    return menu
+  }
+
+  @Test func menuReflectsTheState() throws {
+    var items = menu().items
+    #expect(items[0].title == "Grant Accessibility Permission…")
+    #expect(items.contains { $0.title == "Set PIN…" })
+    #expect(items.first { $0.title == "Type PIN" }?.action == nil)
+    #expect(items.first { $0.title == "Auto-detect" }?.subtitle == "No rules yet")
+    let rules = try #require(items.first { $0.title == "Rules" }?.submenu)
+    #expect(rules.items.first?.title == "No rules yet")
+
+    Typer.trustCheck = { _ in true }
+    try Data().write(to: PinVault.file)
+    try RuleStore.shared.save(rule(name: "Good"))
+    try RuleStore.shared.save(rule(name: "", text: "(", isRegex: true))
+    items = menu().items
+    #expect(items[0].title == "Ready")
+    #expect(items.contains { $0.title == "Change PIN…" })
+    #expect(items.first { $0.title == "Type PIN" }?.action != nil)
+    #expect(items.first { $0.title == "Auto-detect" }?.subtitle == "1 rule")
+    let list = try #require(items.first { $0.title == "Rules" }?.submenu).items
+    #expect(list[0].title == "Good" && list[0].subtitle == "Enter the PIN")
+    #expect(list[1].title == "Unnamed rule" && list[1].subtitle?.hasPrefix("Not used:") == true)
+
+    try RuleStore.shared.save(rule(name: "Third"))
+    #expect(menu().items.first { $0.title == "Auto-detect" }?.subtitle == "2 rules")
+
+    delegate.busy = true
+    #expect(menu().items[0].title == "Waiting for Touch ID…")
+    delegate.busy = false
+    delegate.toggleAutoDetect()
+    #expect(menu().items[0].title == "Auto-detect off")
+    delegate.toggleAutoDetect()
+
+    try PrivateFile.write(Data("{".utf8), to: dir.appending(path: "rules.json"))
+    let broken = try #require(menu().items.first { $0.title == "Rules" }?.submenu)
+    #expect(broken.items[0].title == "Rules file can’t be used")
+  }
+
+  @Test func togglesReturn() {
+    let before = UserDefaults.standard.bool(forKey: "pressReturn")
+    delegate.toggleReturn()
+    #expect(UserDefaults.standard.bool(forKey: "pressReturn") == !before)
+    delegate.toggleReturn()
+  }
+
+  @Test func editsSavesAndDeletesRules() throws {
+    let store = RuleStore.shared
+    let sender = NSMenuItem()
+    delegate.editRule(sender)
+    #expect(alerts.isEmpty)
+
+    var r = rule(name: "Old")
+    try store.save(r)
+    sender.representedObject = r.id
+    delegate.busy = true
+    delegate.editRule(sender)
+    delegate.busy = false
+    #expect(alerts.isEmpty)
+
+    // Cancel, then save a changed name.
+    answers = [.alertSecondButtonReturn]
+    delegate.editRule(sender)
+    edit = { alert in
+      ((alert.accessoryView as? NSGridView)?.cell(atColumnIndex: 1, rowIndex: 0).contentView
+        as? NSTextField)?.stringValue = "New"
+    }
+    answers = [.alertFirstButtonReturn]
+    delegate.editRule(sender)
+    edit = nil
+    r.name = "New"
+    #expect(store.rules == [r])
+    #expect(titles == ["Edit rule", "Edit rule"])
+    #expect(alerts[0].buttons.map(\.title) == ["Save", "Cancel", "Delete"])
+
+    // An invalid rule is not saved: the problem is shown and the alert stays.
+    let bad = rule(name: "Bad", text: "(", isRegex: true)
+    try store.save(bad)
+    sender.representedObject = bad.id
+    alerts = []
+    answers = [.alertFirstButtonReturn, .alertSecondButtonReturn]
+    delegate.editRule(sender)
+    #expect(alerts.count == 2 && alerts[0].informativeText.hasPrefix("The dialog text is not"))
+
+    answers = [.alertThirdButtonReturn]
+    delegate.editRule(sender)
+    #expect(store.rules == [r])
+  }
+
+  @Test func savingOverAnUnusableRulesFile() throws {
+    let file = dir.appending(path: "rules.json")
+    try PrivateFile.write(Data("{".utf8), to: file)
+    answers = [.alertFirstButtonReturn]
+    #expect(!delegate.saveRule(rule()))
+    #expect(titles == ["Replace the rules file?"])
+
+    answers = [.alertSecondButtonReturn]
+    #expect(delegate.saveRule(rule()))
+    #expect(RuleStore.shared.rules.count == 1)
+
+    // The file can't be replaced: the error is shown.
+    try FileManager.default.removeItem(at: file)
+    try FileManager.default.createDirectory(
+      at: file.appending(path: "inner"), withIntermediateDirectories: true)
+    alerts = []
+    answers = [.alertSecondButtonReturn, .alertFirstButtonReturn]
+    #expect(!delegate.saveRule(rule()))
+    #expect(titles == ["Replace the rules file?", "Could not save the rule"])
+  }
+
+  @Test func newRuleFromADialog() {
+    let draft = rule(name: "Draft")
+    answers = [.alertSecondButtonReturn]
+    #expect(!delegate.showRule(draft, seenTexts: ["Enter the PIN"]))
+    #expect(alerts[0].messageText == "Add rule" && alerts[0].buttons.count == 2)
+    #expect(delegate.showRule(draft, seenTexts: ["Enter the PIN"]))
+    #expect(RuleStore.shared.rules == [draft])
+  }
+
+  @Test func addRuleNeedsAFocusedField() async {
+    delegate.addRule()
+    await until({ !self.alerts.isEmpty }, timeout: 5)
+    #expect(titles == ["No field to make a rule from"])
+  }
+
+  @Test func typePINNeedsAFocusedField() {
+    delegate.typePIN()
+    #expect(titles == ["No field to fill"])
+  }
+
+  @Test func setPIN() async throws {
+    var fields: [NSSecureTextField] = []
+    edit = { alert in
+      fields = alert.accessoryView?.subviews.compactMap { $0 as? NSSecureTextField } ?? []
+    }
+    delegate.busy = true
+    delegate.setPIN()
+    delegate.busy = false
+    #expect(alerts.isEmpty)
+
+    answers = [.alertSecondButtonReturn]
+    delegate.setPIN()
+    #expect(titles == ["Store your YubiKey PIN"] && fields.count == 2)
+
+    // Mismatch, too short, then valid.
+    var entries = [("1234", "5678"), ("12", "12"), ("123456", "123456")]
+    alerts = []
+    shown = []
+    edit = { alert in
+      let fields = alert.accessoryView?.subviews.compactMap { $0 as? NSSecureTextField } ?? []
+      guard fields.count == 2, !entries.isEmpty else { return }
+      let (a, b) = entries.removeFirst()
+      fields[0].stringValue = a
+      fields[1].stringValue = b
+    }
+    answers = [.alertFirstButtonReturn, .alertFirstButtonReturn, .alertFirstButtonReturn]
+    delegate.setPIN()
+    #expect(shown[1].hasPrefix("The PINs don’t match."))
+    #expect(shown[2].hasPrefix(PinVault.lengthRule))
+    if SecureEnclave.isAvailable {
+      #expect(PinVault.isSet && alerts.count == 3)
+    } else {
+      #expect(titles.last == "Could not store the PIN")
+    }
+  }
+
+  @Test func removePIN() throws {
+    try Data().write(to: PinVault.file)
+    delegate.busy = true
+    delegate.removePIN()
+    delegate.busy = false
+    answers = [.alertFirstButtonReturn]
+    delegate.removePIN()
+    #expect(PinVault.isSet && titles == ["Remove the stored PIN?"])
+    answers = [.alertSecondButtonReturn]
+    delegate.removePIN()
+    #expect(!PinVault.isSet)
+
+    // Removal fails when the folder is read-only.
+    try Data().write(to: PinVault.file)
+    try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+    defer {
+      try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+    }
+    alerts = []
+    answers = [.alertSecondButtonReturn, .alertFirstButtonReturn]
+    delegate.removePIN()
+    #expect(titles == ["Remove the stored PIN?", "Could not remove the PIN"])
+  }
+
+  @Test func reportsUnlockErrors() {
+    for code in [LAError.Code.userCancel, .systemCancel, .appCancel, .userFallback] {
+      delegate.report(LAError(code))
+    }
+    #expect(alerts.isEmpty)
+    delegate.report(LAError(.biometryLockout))
+    delegate.report(LAError(.biometryNotEnrolled))
+    delegate.report(LAError(.authenticationFailed))
+    delegate.report(PinVault.VaultError.corrupt)
+    #expect(
+      titles == [
+        "Touch ID is locked", "Touch ID is not available", "Could not unlock the PIN",
+        "Could not unlock the PIN",
+      ])
+    #expect(alerts[2].informativeText.contains("fingerprints"))
+    #expect(alerts[3].informativeText.contains("Set the PIN again."))
+  }
+
+  @Test func copyPIN() async throws {
+    delegate.busy = true
+    delegate.copyPIN()
+    delegate.busy = false
+    answers = [.alertSecondButtonReturn]
+    delegate.copyPIN()
+    #expect(titles == ["Store your YubiKey PIN"])
+
+    try Data().write(to: PinVault.file)
+    delegate.copyPIN()
+    #expect(delegate.busy)
+    await until { !self.delegate.busy }
+    #expect(titles.count == 1)
+
+    // Quitting clears the clipboard only if it still holds the PIN.
+    delegate.applicationWillTerminate(Notification(name: .init("test")))
+    let before = NSPasteboard.general.changeCount
+    delegate.clipboardPINChangeCount = before - 1
+    delegate.applicationWillTerminate(Notification(name: .init("test")))
+    #expect(NSPasteboard.general.changeCount == before)
+  }
+
+  // MARK: Approval and filling
+
+  private func prompt(
+    _ r: FieldRule, programs: [Program], unreadable: Bool = false
+  ) -> PromptWatcher.Inspection {
+    inspection(
+      r,
+      stack: ProgramStack(
+        programs: programs.map {
+          .init(kind: .app, path: $0.path, probe: .process(pid: 1, kind: "app"))
+        }),
+      programs: programs.map {
+        Fingerprint.Observed(probe: .process(pid: 1, kind: "app"), program: $0)
+      })
+  }
+
+  @Test func approvalExplainsWhatIsNew() throws {
+    let a = Program(kind: "app", path: "/a", hash: "cdhash:1", detail: nil)
+    let a2 = Program(kind: "app", path: "/a", hash: "cdhash:2", detail: "v2")
+    let b = Program(kind: "app", path: "/b", hash: "cdhash:3", detail: nil)
+    let r = rule(stack: [Entry(kind: .app, path: "/a", requirement: nil)])
+    let approval = try #require(r.approval)
+
+    // Nothing to approve without a rule, or when everything is trusted.
+    var (session, _) = try sessionAndBlob(trusted: [approval, a])
+    #expect(delegate.approve(inspection(nil), session: session) == .declined)
+    #expect(delegate.approve(prompt(r, programs: [a]), session: session) == .trusted)
+
+    answers = [.alertFirstButtonReturn]
+    #expect(delegate.approve(prompt(r, programs: [a2]), session: session) == .declined)
+    #expect(titles.last == "Trust this program with your PIN?")
+    #expect(alerts.last?.informativeText.contains("CHANGED") == true)
+
+    (session, _) = try sessionAndBlob(trusted: [approval])
+    answers = [.alertFirstButtonReturn]
+    var r2 = r
+    r2.text = "Changed"
+    let pair = rule(stack: [
+      Entry(kind: .app, path: "/a", requirement: nil),
+      Entry(kind: .parent, path: "/b", requirement: nil),
+    ])
+    (session, _) = try sessionAndBlob(trusted: [try #require(pair.approval)])
+    let twoPrograms = prompt(pair, programs: [a, b])
+    _ = delegate.approve(twoPrograms, session: session)
+    #expect(titles.last == "Trust these programs with your PIN?")
+
+    (session, _) = try sessionAndBlob(trusted: [approval, a], unreadable: true)
+    answers = [.alertFirstButtonReturn]
+    _ = delegate.approve(prompt(r2, programs: [a]), session: session)
+    #expect(titles.last == "Trust this rule with your PIN?")
+    #expect(alerts.last?.informativeText.contains("could not be read") == true)
+    #expect(alerts.last?.informativeText.contains("CHANGED since you approved it") == true)
+
+    (session, _) = try sessionAndBlob()
+    answers = [.alertSecondButtonReturn]
+    #expect(delegate.approve(prompt(r, programs: [a]), session: session) == .approved)
+    #expect(titles.last == "Trust this rule and its programs with your PIN?")
+    #expect(alerts.last?.informativeText.contains("not approved yet") == true)
+    #expect(alerts.last?.informativeText.contains("not seen before") == true)
+
+    // The vault changed in the meantime.
+    try PinVault.remove()
+    answers = [.alertSecondButtonReturn, .alertFirstButtonReturn]
+    #expect(delegate.approve(prompt(r, programs: [a]), session: session) == .declined)
+    #expect(titles.last == "Could not save the trusted programs")
+  }
+
+  @Test func unlockAndTypeGuards() async throws {
+    let child = try Child("/bin/sleep", ["30"])
+    let target = AXUIElementCreateApplication(child.pid)
+    let r = rule(stack: [Entry(kind: .app, path: "/a", requirement: nil)])
+    let a = Program(kind: "app", path: "/a", hash: "cdhash:1", detail: nil)
+    let info = prompt(r, programs: [a])
+
+    // No PIN: asks for one.
+    answers = [.alertSecondButtonReturn]
+    delegate.unlockAndType(info, target: target, reactivate: false)
+    #expect(titles == ["Store your YubiKey PIN"])
+
+    // Not trusted for Accessibility.
+    try Data().write(to: PinVault.file)
+    delegate.unlockAndType(info, target: target, reactivate: false)
+    #expect(!delegate.busy)
+
+    // Touch ID cancelled.
+    Typer.trustCheck = { _ in true }
+    delegate.unlockAndType(info, target: target, reactivate: false)
+    await until { !self.delegate.busy }
+
+    // The approval is declined.
+    let (session, _) = try sessionAndBlob()
+    delegate.unlockPIN = { _ in (Array("1234".utf8), session) }
+    answers = [.alertFirstButtonReturn]
+    delegate.unlockAndType(info, target: target, reactivate: false)
+    await until { !self.delegate.busy }
+    #expect(titles.last == "Trust this rule and its programs with your PIN?")
+  }
+
+  @Test func fillingWaitsForFocus() async throws {
+    let child = try Child("/bin/sleep", ["30"])
+    let target = AXUIElementCreateApplication(child.pid)
+    let r = rule(stack: [Entry(kind: .app, path: "/a", requirement: nil)])
+    let a = Program(kind: "app", path: "/a", hash: "cdhash:1", detail: nil)
+    let info = prompt(r, programs: [a])
+    let (session, _) = try sessionAndBlob(trusted: [try #require(r.approval), a])
+    Typer.trustCheck = { _ in true }
+    delegate.unlockPIN = { _ in (Array("1234".utf8), session) }
+
+    // Asked again right after a fill: the user is asked first.
+    delegate.watcher.recordFill(from: info.source)
+    answers = [.alertFirstButtonReturn]
+    delegate.autoFill(target, info)
+    #expect(titles == ["Fill the PIN again?"] && !delegate.busy)
+
+    // The field never gets focus, so nothing is typed.
+    delegate.watcher.forgetFills()
+    delegate.autoFill(target, info)
+    #expect(delegate.busy)
+    await until({ !self.delegate.busy }, timeout: 5)
+    #expect(!delegate.busy && delegate.focusWait == nil)
+    #expect(titles == ["Fill the PIN again?"])
+  }
+}
+
+@MainActor
+struct TruncationTests {
+  @Test func shortTextIsKept() {
+    #expect(AppDelegate.truncated("sudo", to: 10) == "sudo")
+    #expect(AppDelegate.truncated("0123456789", to: 10) == "0123456789")
+  }
+
+  @Test func longTextEndsInEllipsisWithinLimit() {
+    let cut = AppDelegate.truncated("Enter PIN for your security key please", to: 10)
+    #expect(cut == "Enter PIN…")
+    #expect(cut.count <= 10)
+  }
+}
