@@ -68,13 +68,17 @@ jobs:
           gh release create "v$VERSION" "build/TouchPIN-$VERSION.zip" \
             --target "$GITHUB_SHA" --title "TouchPIN $VERSION" --generate-notes
 
-      - name: Update cask
+      # Points the cask at the release and keeps the project's MARKETING_VERSION on the tag.
+      - name: Update cask and version
         run: |
           SHA=$(shasum -a 256 "build/TouchPIN-$VERSION.zip" | cut -d' ' -f1)
           git fetch --depth=1 origin main
           git checkout -B main origin/main
           sed -i '' -e "s/^  version \".*\"/  version \"$VERSION\"/" \
                     -e "s/^  sha256 \".*\"/  sha256 \"$SHA\"/" Casks/touchpin.rb
+          sed -i '' -e "s/\"MARKETING_VERSION\": \"[^\"]*\"/\"MARKETING_VERSION\": \"$VERSION\"/" \
+            TouchPIN.xcodeproj/project.xcproj
+          grep -q "\"MARKETING_VERSION\": \"$VERSION\"" TouchPIN.xcodeproj/project.xcproj
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "touchpin $VERSION"
