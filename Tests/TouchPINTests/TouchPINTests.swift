@@ -11,6 +11,11 @@ import Testing
 
 private typealias Entry = FieldRule.Entry
 
+/// Storing needs a Secure Enclave key bound to enrolled Touch ID, which CI runners lack.
+private let canStorePIN =
+  SecureEnclave.isAvailable
+  && LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+
 private let safari = Entry(
   kind: .app, path: "/Applications/Safari.app/Contents/MacOS/Safari",
   requirement: #"identifier "com.apple.Safari" and anchor apple"#)
@@ -719,7 +724,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(!PinVault.isSet)
   }
 
-  @Test(.enabled(if: SecureEnclave.isAvailable)) func storesInTheSecureEnclave() throws {
+  @Test(.enabled(if: canStorePIN)) func storesInTheSecureEnclave() throws {
     try PinVault.store(pin: "123456")
     let data = try #require(try PrivateFile.read(PinVault.file))
     let blob = try JSONDecoder().decode(PinVault.Blob.self, from: data)
@@ -1091,7 +1096,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     delegate.setPIN()
     #expect(shown[1].hasPrefix("The PINs don’t match."))
     #expect(shown[2].hasPrefix(PinVault.lengthRule))
-    if SecureEnclave.isAvailable {
+    if canStorePIN {
       #expect(PinVault.isSet && alerts.count == 3)
     } else {
       #expect(titles.last == "Could not store the PIN")
