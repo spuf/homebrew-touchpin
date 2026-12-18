@@ -653,6 +653,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     PinVault.file = dir.appending(path: "pin.json")
     RuleStore.shared = RuleStore(file: dir.appending(path: "rules.json"))
     Typer.trustCheck = { _ in false }
+    delegate.focusedElement = { nil }
     savedDefaults = Dictionary(
       uniqueKeysWithValues: ["pressReturn", "autoDetect"].map {
         ($0, UserDefaults.standard.object(forKey: $0))

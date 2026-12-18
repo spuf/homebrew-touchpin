@@ -1344,6 +1344,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
   var focusWait: FocusWait?
+  /// The field Add Rule and Type PIN act on; tests replace it so the runner's desktop doesn't matter.
+  var focusedElement: () -> AXUIElement? = AX.focusedElement
 
   var pressReturn: Bool {
     get { UserDefaults.standard.bool(forKey: "pressReturn") }
@@ -1544,7 +1546,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   @objc func addRule() {
     DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
       guard !self.busy else { return }
-      guard let el = AX.focusedElement(), let info = PromptWatcher.inspect(el) else {
+      guard let el = self.focusedElement(), let info = PromptWatcher.inspect(el) else {
         self.showAlert(
           "No field to make a rule from",
           "Click into the PIN field within 3 seconds. TouchPIN also needs Accessibility permission."
@@ -1630,7 +1632,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   @objc func typePIN() {
-    guard let el = AX.focusedElement(), let info = PromptWatcher.inspect(el) else {
+    guard let el = focusedElement(), let info = PromptWatcher.inspect(el) else {
       showAlert(
         "No field to fill", "Click into the PIN field first, then choose Type PIN from the menu.")
       return
