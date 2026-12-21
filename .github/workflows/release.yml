@@ -23,10 +23,6 @@ jobs:
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: xcode-27
     timeout-minutes: 30
-    env:
-      # SHA-256 fingerprint of the release certificate (ECDSA P-384).
-      # Checked before signing, in the signed app and in the zip; any other certificate fails the release.
-      CERT_SHA256: B40287C719C448F78E46EDEF9A24801EDDD30FAA2CEDF230F56D8ED75321C329
     permissions:
       contents: read
     outputs:
@@ -104,6 +100,9 @@ jobs:
       attestations: write # store it
     env:
       VERSION: ${{ needs.build.outputs.version }}
+      # SHA-256 fingerprint of the release certificate (ECDSA P-384).
+      # Checked before signing, in the signed app and in the zip; any other certificate fails the release.
+      CERT_SHA256: B40287C719C448F78E46EDEF9A24801EDDD30FAA2CEDF230F56D8ED75321C329
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
