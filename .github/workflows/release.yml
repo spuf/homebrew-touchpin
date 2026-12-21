@@ -26,7 +26,7 @@ jobs:
     env:
       # SHA-256 fingerprint of the release certificate (ECDSA P-384).
       # Checked before signing, in the signed app and in the zip; any other certificate fails the release.
-      CERT_SHA256: 641211E8BCB7730A6DD49080166A274ACE7528E1802E6350B57E5D6FE54BA66D
+      CERT_SHA256: B40287C719C448F78E46EDEF9A24801EDDD30FAA2CEDF230F56D8ED75321C329
     permissions:
       contents: read
     outputs:

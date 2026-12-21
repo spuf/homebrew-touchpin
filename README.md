@@ -22,7 +22,7 @@ Each release zip has a signed [build provenance attestation](https://docs.github
 gh attestation verify TouchPIN-1.2.3.zip --repo spuf/homebrew-touchpin
 ```
 
-The app should be signed with the release certificate (ECDSA P-384), whose SHA-256 fingerprint is `641211E8BCB7730A6DD49080166A274ACE7528E1802E6350B57E5D6FE54BA66D`:
+The app should be signed with the release certificate (ECDSA P-384), whose SHA-256 fingerprint is `B40287C719C448F78E46EDEF9A24801EDDD30FAA2CEDF230F56D8ED75321C329`:
 
 ```sh
 cd "$(mktemp -d)" && codesign -d --extract-certificates /Applications/TouchPIN.app && shasum -a 256 codesign0
