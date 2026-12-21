@@ -732,6 +732,14 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
 // MARK: - Accessibility and typing (no Accessibility permission needed)
 
+@Test func permissionNameFollowsTheMacOSRename() {
+  let v = { OperatingSystemVersion(majorVersion: $0, minorVersion: $1, patchVersion: 0) }
+  #expect(Typer.permissionName(on: v(26, 4)) == "Accessibility")
+  #expect(Typer.permissionName(on: v(27, 2)) == "Accessibility")
+  #expect(Typer.permissionName(on: v(27, 3)) == "System & App Protection Override")
+  #expect(Typer.permissionName(on: v(28, 0)) == "System & App Protection Override")
+}
+
 @Suite struct Accessibility {
   @Test func secureFields() {
     #expect(AX.isSecureField(role: nil, subrole: kAXSecureTextFieldSubrole))
@@ -1227,7 +1235,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
   @Test func menuReflectsTheState() throws {
     var items = menu().items
-    #expect(items[0].title == "Grant Accessibility Permission…")
+    #expect(items[0].title == "Grant \(Typer.permissionName()) Permission…")
     #expect(items.contains { $0.title == "Set PIN…" })
     #expect(items.first { $0.title == "Type PIN" }?.action == nil)
     #expect(items.first { $0.title == "Auto-detect" }?.subtitle == "No rules yet")

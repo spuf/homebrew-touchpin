@@ -10,7 +10,7 @@ macOS 26+, Apple Silicon, Touch ID.
 brew install --cask spuf/touchpin/touchpin
 ```
 
-On first launch, store your PIN, grant **Accessibility** (System Settings → Privacy & Security), and add rules (none by default).
+On first launch, store your PIN, grant access in System Settings → Privacy & Security → **System & App Protection Override** (called **Accessibility** before macOS 27.3), and add rules (none by default).
 
 TouchPIN is signed with its own self-signed certificate rather than an Apple Developer ID, so the cask clears the quarantine flag. Every release uses the same certificate, so Accessibility stays granted across upgrades.
 

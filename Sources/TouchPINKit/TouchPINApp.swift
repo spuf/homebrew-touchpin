@@ -914,6 +914,15 @@ enum Typer {
   @discardableResult
   static func isTrusted(prompt: Bool) -> Bool { trustCheck(prompt) }
 
+  /// What System Settings calls the Accessibility permission in Privacy & Security:
+  /// macOS 27.3 renamed the list.
+  static func permissionName(
+    on version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+  ) -> String {
+    (version.majorVersion, version.minorVersion) >= (27, 3)
+      ? "System & App Protection Override" : "Accessibility"
+  }
+
   /// Replaced by tests, so they never show the system prompt.
   nonisolated(unsafe) static var trustCheck: (Bool) -> Bool = { prompt in
     AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": prompt] as CFDictionary)
@@ -1832,8 +1841,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   func statusRow() -> NSMenuItem {
     guard Typer.isTrusted(prompt: false) else {
       return item(
-        "Grant Accessibility Permission…", #selector(openAccessibility),
-        symbol: "exclamationmark.triangle.fill", subtitle: "Needed to fill the PIN")
+        "Grant \(Typer.permissionName()) Permission…", #selector(openAccessibility),
+        symbol: "exclamationmark.triangle.fill",
+        subtitle: "Privacy & Security; needed to fill the PIN")
     }
     let color: NSColor =
       switch status {
@@ -1866,7 +1876,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       guard let el = self.focusedElement(), let info = PromptWatcher.inspect(el) else {
         self.showAlert(
           "No field to make a rule from",
-          "Click into the PIN field within 3 seconds. TouchPIN also needs Accessibility permission."
+          "Click into the PIN field within 3 seconds. TouchPIN also needs \(Typer.permissionName()) permission (Privacy & Security)."
         )
         return
       }

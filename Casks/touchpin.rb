@@ -27,7 +27,8 @@ cask "touchpin" do
   zap trash: "~/Library/Application Support/TouchPIN"
 
   caveats <<~EOS
-    Grant Accessibility access on first launch (System Settings > Privacy & Security >
-    Accessibility). Releases share one signing certificate, so the grant survives upgrades.
+    Grant access on first launch in System Settings > Privacy & Security >
+    System & App Protection Override (macOS 27.3+; "Accessibility" on earlier versions).
+    Releases share one signing certificate, so the grant survives upgrades.
   EOS
 end
