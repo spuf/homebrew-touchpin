@@ -60,9 +60,14 @@ private final class Child {
   let process = Process()
   var pid: pid_t { process.processIdentifier }
 
-  init(_ path: String, _ args: [String] = [], cwd: URL? = nil) throws {
+  /// A clean environment by default, so the test runner's own `DYLD_*` variables don't leak in.
+  init(
+    _ path: String, _ args: [String] = [], cwd: URL? = nil,
+    env: [String: String] = ["PATH": "/usr/bin:/bin"]
+  ) throws {
     process.executableURL = URL(filePath: path)
     process.arguments = args
+    process.environment = env
     process.currentDirectoryURL = cwd
     process.standardOutput = FileHandle.nullDevice
     process.standardError = FileHandle.nullDevice
@@ -77,6 +82,15 @@ private final class Child {
   deinit {
     process.terminate()
     process.waitUntilExit()
+  }
+}
+
+/// What `ProgramStack` reports for a child of this test process, which `swift test` may have
+/// started with `DYLD_*` variables.
+private func problemOfTestParent() -> String? {
+  let path = Proc.executablePath(getpid()) ?? ""
+  return ProgramStack.injectingVariable(in: Proc.environment(getpid()) ?? []).map {
+    "\(path) was started with \($0), which can change the code it runs."
   }
 }
 
@@ -329,7 +343,8 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
       from: inspection(
         stack: ProgramStack(programs: [
           .init(kind: .app, path: "/bin/sleep", probe: .process(pid: sleep.pid, kind: "app")),
-          .init(kind: .script, path: script.path, probe: .script(argument: script.path, pid: 1)),
+          .init(
+            kind: .script, path: script.path, probe: .script(argument: script.path, pid: sleep.pid)),
         ])))
     #expect(withScript.name == "askpass.sh")
     #expect(withScript.stack[1].requirement == nil)
@@ -352,6 +367,42 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(Proc.parentPID(child.pid) == getpid())
     #expect(Proc.currentDirectory(child.pid) == dir.path.resolvingSymlinksInPath)
     #expect(Proc.code(of: child.pid) != nil)
+    let started = try #require(Proc.startTime(child.pid))
+    #expect(Proc.isLater(started, than: timespec(tv_sec: time(nil) - 60, tv_nsec: 0)))
+    #expect(!Proc.isLater(started, than: timespec(tv_sec: time(nil) + 1, tv_nsec: 0)))
+  }
+
+  @Test func environment() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    // macOS hides the environment of Apple's own programs, so use an ad-hoc signed copy.
+    let path = try adHocSleep(in: dir)
+    let child = try Child(path, ["30"], env: ["FOO": "bar=baz"])
+    #expect(Proc.environment(child.pid)?.contains("FOO=bar=baz") == true)
+    #expect(Proc.arguments(child.pid)?.last == "30")
+    #expect(Proc.environment(try deadPID()) == nil)
+  }
+
+  @Test func injectingVariables() {
+    #expect(ProgramStack.injectingVariable(in: ["PATH=/bin", "HOME=/x", "LANG=C"]) == nil)
+    #expect(ProgramStack.injectingVariable(in: ["PATH=/bin", "PYTHONPATH=/x"]) == "PYTHONPATH")
+    #expect(ProgramStack.injectingVariable(in: ["DYLD_INSERT_LIBRARIES=/x.dylib"]) != nil)
+    #expect(ProgramStack.injectingVariable(in: ["BASH_FUNC_ls%%=() { :; }"]) == "BASH_FUNC_ls%%")
+    #expect(ProgramStack.injectingVariable(in: ["NODE_OPTIONS"]) == "NODE_OPTIONS")
+    #expect(ProgramStack.injectingVariable(in: ["MY_PYTHONPATH=/x"]) == nil)
+  }
+
+  @Test func stackOfAnInjectedProgram() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let path = try adHocSleep(in: dir)
+    let cleanChild = try Child(path, ["30"])
+    let clean = ProgramStack(pid: cleanChild.pid)
+    #expect(clean.problem == problemOfTestParent())
+    let child = try Child(path, ["30"], env: ["PATH": "/bin", "SSH_SK_PROVIDER": "/x.dylib"])
+    let stack = ProgramStack(pid: child.pid)
+    #expect(stack.problem?.contains("SSH_SK_PROVIDER") == true)
+    #expect(stack.programs.map(\.kind) == [.app, .parent])
   }
 
   @Test func deadProcess() throws {
@@ -397,7 +448,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   @Test func stackOfAPlainProgram() throws {
     let child = try Child("/bin/sleep", ["30"])
     let stack = ProgramStack(pid: child.pid)
-    #expect(stack.problem == nil)
+    #expect(stack.problem == problemOfTestParent())
     #expect(stack.parentPID == getpid())
     #expect(stack.programs.map(\.kind) == [.app, .parent])
     #expect(stack.programs[0].path == "/bin/sleep")
@@ -409,7 +460,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     try Data("sleep 30; :\n".utf8).write(to: dir.appending(path: "wait.zsh"))
     let child = try Child("/bin/zsh", ["wait.zsh"], cwd: dir)
     let stack = ProgramStack(pid: child.pid)
-    #expect(stack.problem == nil)
+    #expect(stack.problem == problemOfTestParent())
     #expect(stack.programs.map(\.kind) == [.app, .script, .parent])
     #expect(stack.programs[1].path == dir.appending(path: "wait.zsh").path)
 
@@ -478,14 +529,62 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
       relative
         == Program(
           kind: "script", path: file.path, hash: "sha256:" + sha256Hex(content), detail: nil))
-    #expect(Fingerprint.ofScript(file.path, pid: 0) == relative)
+    #expect(Fingerprint.ofScript(file.path, pid: child.pid) == relative)
     #expect(Fingerprint.ofScript("s.sh", pid: try deadPID()) == nil)
-    #expect(Fingerprint.ofScript(dir.appending(path: "missing").path, pid: 0) == nil)
+    #expect(Fingerprint.ofScript(dir.appending(path: "missing").path, pid: child.pid) == nil)
 
     let big = dir.appending(path: "big.sh")
     try Data(count: 1024 * 1024 + 1).write(to: big)
-    #expect(Fingerprint.ofScript(big.path, pid: 0) == nil)
+    let later = try Child("/bin/sleep", ["30"])
+    #expect(Fingerprint.ofScript(big.path, pid: later.pid) == nil)
     #expect(Fingerprint.sha256(ofFile: dir.path, maxSize: 1) == nil)
+  }
+
+  @Test func scriptsChangedAfterLaunch() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fm = FileManager.default
+    let file = dir.appending(path: "s.sh")
+    try Data("echo hi\n".utf8).write(to: file)
+    let link = dir.appending(path: "link.sh")
+    try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "s.sh")
+    let child = try Child("/bin/sleep", ["30"])
+    let observed = try #require(Fingerprint.observe(.script(argument: link.path, pid: child.pid)))
+    #expect(observed.program.path == file.path.resolvingSymlinksInPath)
+    #expect(Fingerprint.unchanged([observed]))
+
+    // Re-pointing the link after launch: the program may have read another file through it.
+    usleep(2_000)
+    try fm.removeItem(at: link)
+    try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "s.sh")
+    #expect(Fingerprint.ofScript(link.path, pid: child.pid) == nil)
+    #expect(Fingerprint.ofScript(file.path, pid: child.pid) != nil)
+    #expect(!Fingerprint.unchanged([observed]))
+
+    // Same content, but written after launch: the program may have run another version.
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    #expect(Fingerprint.ofScript(file.path, pid: child.pid) == nil)
+    let relaunched = try Child("/bin/sleep", ["30"])
+    #expect(Fingerprint.ofScript(file.path, pid: relaunched.pid) != nil)
+  }
+
+  @Test func resolvesLinks() throws {
+    let dir = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fm = FileManager.default
+    let real = dir.path.resolvingSymlinksInPath
+    try fm.createDirectory(at: dir.appending(path: "a/b"), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(atPath: dir.appending(path: "up").path, withDestinationPath: "a/b/..")
+    try fm.createSymbolicLink(atPath: dir.appending(path: "abs").path, withDestinationPath: real)
+    try fm.createSymbolicLink(atPath: dir.appending(path: "loop").path, withDestinationPath: "loop")
+    let future = timespec(tv_sec: time(nil) + 60, tv_nsec: 0)
+    let past = timespec(tv_sec: 0, tv_nsec: 0)
+    #expect(Proc.resolve(dir.path + "/up/b/./", linksNotChangedAfter: future) == real + "/a/b")
+    #expect(Proc.resolve(dir.path + "/abs/a", linksNotChangedAfter: future) == real + "/a")
+    #expect(Proc.resolve(dir.path + "/loop", linksNotChangedAfter: future) == nil)
+    #expect(Proc.resolve(dir.path + "/missing", linksNotChangedAfter: future) == nil)
+    #expect(Proc.resolve(dir.path + "/up", linksNotChangedAfter: past) == nil)
+    #expect(Proc.resolve(real + "/a", linksNotChangedAfter: past) == real + "/a")
   }
 
   @Test func observeAndRecheck() throws {
@@ -496,13 +595,13 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let child = try Child("/bin/sleep", ["30"])
 
     let observed = [
-      try #require(Fingerprint.observe(.script(argument: file.path, pid: 0))),
+      try #require(Fingerprint.observe(.script(argument: file.path, pid: child.pid))),
       try #require(Fingerprint.observe(.process(pid: child.pid, kind: "app"))),
     ]
     #expect(Fingerprint.unchanged(observed))
     try Data("two".utf8).write(to: file)
     #expect(!Fingerprint.unchanged(observed))
-    #expect(Fingerprint.observe(.script(argument: "/nonexistent", pid: 0)) == nil)
+    #expect(Fingerprint.observe(.script(argument: "/nonexistent", pid: child.pid)) == nil)
     #expect(Fingerprint.hex(Data([0, 1, 0xab])) == "0001ab")
   }
 }

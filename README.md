@@ -70,8 +70,12 @@ The field must be a password field, outside web pages, and the only text field i
 - New or changed rules fill nothing until approved with Touch ID, even if edited outside the app. Changing the PIN resets approvals.
 - The PIN is encrypted with a Secure Enclave key gated by `biometryCurrentSet` (ECDH → HKDF-SHA256 → AES-GCM) in `pin.json` (mode 600), next to `rules.json`.
 - Approvals are encrypted in the same file; tampering resets them.
+- Programs started with variables that load other code (`DYLD_*`, `PYTHONPATH`, `NODE_OPTIONS`, `BASH_ENV`, `SSH_SK_PROVIDER`, …) aren't filled. macOS hides the environment of its own programs (`/bin/zsh`, `osascript`, `/usr/bin/ssh`); those ignore `DYLD_*`, but shell startup variables can't be checked for them.
+- Scripts, unsigned programs and links to them that changed after the program started aren't filled: it may have run another version.
 - Hardened runtime, PIN wiped after use, no password fallback.
 - The YubiKey still needs a touch.
+
+Fingerprints can't see everything an approved program reads: its config (`~/.zshenv`, `~/.ssh/config`), `PATH`, or the folders above a script. Keep approved scripts where only an administrator can change them.
 
 ## Uninstall
 

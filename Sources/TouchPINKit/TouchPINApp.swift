@@ -47,14 +47,36 @@ enum Proc {
     return code
   }
 
-  static func parentPID(_ pid: pid_t) -> pid_t? {
+  private static func bsdInfo(_ pid: pid_t) -> proc_bsdinfo? {
     var info = proc_bsdinfo()
     let size = Int32(MemoryLayout<proc_bsdinfo>.size)
     guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-    return pid_t(info.pbi_ppid)
+    return info
   }
 
-  static func arguments(_ pid: pid_t) -> [String]? {
+  static func parentPID(_ pid: pid_t) -> pid_t? {
+    bsdInfo(pid).map { pid_t($0.pbi_ppid) }
+  }
+
+  /// The end of the microsecond the process started in.
+  static func startTime(_ pid: pid_t) -> timespec? {
+    guard let info = bsdInfo(pid) else { return nil }
+    let usec = Int(info.pbi_start_tvusec) + 1
+    return timespec(
+      tv_sec: Int(info.pbi_start_tvsec) + usec / 1_000_000,
+      tv_nsec: (usec % 1_000_000) * 1000)
+  }
+
+  static func isLater(_ a: timespec, than b: timespec) -> Bool {
+    a.tv_sec != b.tv_sec ? a.tv_sec > b.tv_sec : a.tv_nsec > b.tv_nsec
+  }
+
+  static func arguments(_ pid: pid_t) -> [String]? { procArgs(pid)?.args }
+
+  /// The `NAME=value` strings the process was started with.
+  static func environment(_ pid: pid_t) -> [String]? { procArgs(pid)?.env }
+
+  private static func procArgs(_ pid: pid_t) -> (args: [String], env: [String])? {
     var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
     var size = 0
     guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
@@ -68,14 +90,21 @@ enum Proc {
     var i = MemoryLayout<Int32>.size
     while i < size && buf[i] != 0 { i += 1 }
     while i < size && buf[i] == 0 { i += 1 }
-    var args: [String] = []
-    while args.count < argc && i < size {
+    func next() -> String {
       let start = i
       while i < size && buf[i] != 0 { i += 1 }
-      args.append(String(decoding: buf[start..<i], as: UTF8.self))
-      i += 1
+      defer { i += 1 }
+      return String(decoding: buf[start..<i], as: UTF8.self)
     }
-    return args
+    var args: [String] = []
+    while args.count < argc && i < size { args.append(next()) }
+    var env: [String] = []
+    while i < size {
+      let entry = next()
+      if entry.isEmpty { break }
+      env.append(entry)
+    }
+    return (args, env)
   }
 
   static func executablePath(_ pid: pid_t) -> String? {
@@ -101,6 +130,38 @@ enum Proc {
       throw POSIXError(.EFTYPE)
     }
     return (handle, st)
+  }
+
+  /// `path` with every symbolic link resolved, or nil if a link was made or changed after
+  /// `linksNotChangedAfter`: re-pointing a link creates a new one.
+  static func resolve(_ path: String, linksNotChangedAfter limit: timespec) -> String? {
+    var pending = path.split(separator: "/").map(String.init)
+    var resolved: [String] = []
+    var links = 0
+    while !pending.isEmpty {
+      let component = pending.removeFirst()
+      if component.isEmpty || component == "." { continue }
+      if component == ".." {
+        _ = resolved.popLast()
+        continue
+      }
+      let candidate = "/" + (resolved + [component]).joined(separator: "/")
+      var st = stat()
+      guard lstat(candidate, &st) == 0 else { return nil }
+      guard (st.st_mode & S_IFMT) == S_IFLNK else {
+        resolved.append(component)
+        continue
+      }
+      links += 1
+      guard links <= 32, !isLater(st.st_ctimespec, than: limit) else { return nil }
+      var target = [CChar](repeating: 0, count: Int(MAXPATHLEN) + 1)
+      let n = readlink(candidate, &target, Int(MAXPATHLEN))
+      guard n > 0 else { return nil }
+      let text = String(decoding: target[..<n].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+      if text.hasPrefix("/") { resolved = [] }
+      pending = text.split(separator: "/").map(String.init) + pending
+    }
+    return "/" + resolved.joined(separator: "/")
   }
 
   static func currentDirectory(_ pid: pid_t) -> String? {
@@ -203,7 +264,9 @@ enum Fingerprint {
       default: return nil
       }
     }
-    guard let digest = sha256(ofFile: path, maxSize: 512 * 1024 * 1024) else { return nil }
+    guard let started = Proc.startTime(pid),
+      let digest = sha256(ofFile: path, maxSize: 512 * 1024 * 1024, notChangedAfter: started)
+    else { return nil }
     return Program(kind: kind, path: path, hash: "sha256:" + digest, detail: "unsigned")
   }
 
@@ -219,20 +282,27 @@ enum Fingerprint {
     return Program(kind: kind, path: path, hash: "cdhash:" + hex(cdhash), detail: detail(dict))
   }
 
+  /// Nil if a symbolic link on the way was changed after the program started, since the
+  /// program may have read another file through it.
   static func resolveScript(_ argument: String, pid: pid_t) -> String? {
     var path = argument
     if !path.hasPrefix("/") {
       guard let cwd = Proc.currentDirectory(pid) else { return nil }
       path = (cwd as NSString).appendingPathComponent(path)
     }
-    guard let real = realpath(path, nil) else { return nil }
+    guard let started = Proc.startTime(pid),
+      let linked = Proc.resolve(path, linksNotChangedAfter: started),
+      let real = realpath(linked, nil)
+    else { return nil }
     defer { free(real) }
     return String(cString: real)
   }
 
+  /// Nil if the script changed after the program started: it may have run another version.
   static func ofScript(_ argument: String, pid: pid_t) -> Program? {
-    guard let resolved = resolveScript(argument, pid: pid) else { return nil }
-    guard let digest = sha256(ofFile: resolved, maxSize: 1024 * 1024) else { return nil }
+    guard let resolved = resolveScript(argument, pid: pid), let started = Proc.startTime(pid),
+      let digest = sha256(ofFile: resolved, maxSize: 1024 * 1024, notChangedAfter: started)
+    else { return nil }
     return Program(kind: "script", path: resolved, hash: "sha256:" + digest, detail: nil)
   }
 
@@ -253,10 +323,12 @@ enum Fingerprint {
     return parts.isEmpty ? nil : parts.joined(separator: ", ")
   }
 
-  static func sha256(ofFile path: String, maxSize: Int) -> String? {
-    guard let opened = try? Proc.openRegularFile(path), opened.info.st_size <= maxSize else {
-      return nil
-    }
+  static func sha256(ofFile path: String, maxSize: Int, notChangedAfter: timespec? = nil)
+    -> String?
+  {
+    guard let opened = try? Proc.openRegularFile(path), opened.info.st_size <= maxSize,
+      !(notChangedAfter.map { Proc.isLater(opened.info.st_ctimespec, than: $0) } ?? false)
+    else { return nil }
     var hasher = SHA256()
     while true {
       let chunk: Data?
@@ -884,6 +956,7 @@ struct ProgramStack {
       return
     }
     programs.append(Running(kind: .app, path: path, probe: .process(pid: pid, kind: "app")))
+    problem = Self.environmentProblem(pid, path: path)
 
     if Self.isInterpreter(path) {
       if let args = Proc.arguments(pid), args.count >= 2, !args[1].hasPrefix("-"),
@@ -892,7 +965,8 @@ struct ProgramStack {
         programs.append(
           Running(kind: .script, path: script, probe: .script(argument: args[1], pid: pid)))
       } else {
-        problem = "\(path) runs scripts, and the script file could not be identified."
+        problem =
+          problem ?? "\(path) runs scripts, and the script file could not be identified."
       }
     }
 
@@ -908,6 +982,42 @@ struct ProgramStack {
     parentPID = parent
     programs.append(
       Running(kind: .parent, path: parentPath, probe: .process(pid: parent, kind: "parent")))
+    problem = problem ?? Self.environmentProblem(parent, path: parentPath)
+  }
+
+  /// Environment variables that make a program load other code: a trusted program started with
+  /// them may run anything and still pass every fingerprint and signature check.
+  static let injectingPrefixes = ["DYLD_", "BASH_FUNC_"]
+  static let injectingNames: Set<String> = [
+    "BASH_ENV", "ENV", "ZDOTDIR",
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHONUSERBASE",
+    "PYTHONEXECUTABLE",
+    "RUBYOPT", "RUBYLIB",
+    "PERL5OPT", "PERL5LIB", "PERLLIB", "PERL5DB",
+    "NODE_OPTIONS", "NODE_PATH",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH",
+    "TCLLIBPATH", "PHPRC", "PHP_INI_SCAN_DIR",
+    "SSH_SK_PROVIDER",
+  ]
+
+  /// The first variable in `env` (`NAME=value` strings) that can inject code.
+  static func injectingVariable(in env: [String]) -> String? {
+    for entry in env {
+      let name = String(entry.prefix { $0 != "=" })
+      if injectingNames.contains(name) || injectingPrefixes.contains(where: name.hasPrefix) {
+        return name
+      }
+    }
+    return nil
+  }
+
+  private static func environmentProblem(_ pid: pid_t, path: String) -> String? {
+    guard let env = Proc.environment(pid) else {
+      return "The environment of \(path) could not be checked."
+    }
+    return injectingVariable(in: env).map {
+      "\(path) was started with \($0), which can change the code it runs."
+    }
   }
 
   static func isInterpreter(_ path: String) -> Bool {
@@ -1175,6 +1285,12 @@ final class PromptWatcher {
     onPrompt?(el, info)
   }
 
+  /// The app's name as it describes itself, so only fit to show: no line breaks, bounded length.
+  static func displayName(_ name: String?, pid: pid_t) -> String {
+    let name = FieldRule.normalize(name ?? "")
+    return name.isEmpty ? "pid \(pid)" : AppDelegate.truncated(name, to: 60)
+  }
+
   static func inspect(
     _ el: AXUIElement, kind: (role: String?, subrole: String?)? = nil,
     stopEarly: Bool = false
@@ -1189,7 +1305,7 @@ final class PromptWatcher {
       pid: pid,
       role: kind.role,
       subrole: kind.subrole,
-      appName: app?.localizedName ?? "pid \(pid)",
+      appName: displayName(app?.localizedName, pid: pid),
       candidates: candidates,
       stack: ProgramStack(pid: pid))
 
@@ -1647,7 +1763,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         why += " It is part of a web page."
       } else if !info.isSecure {
         why += " It is not a password field, so the PIN would be visible there."
+      } else if let problem = info.stack.problem {
+        why += " " + problem
       }
+      if let path = info.stack.programs.first?.path { why += "\n\nProgram: \(path)" }
       guard
         confirm(
           "Type your PIN into this field?",
@@ -1742,7 +1861,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     guard canUnlock() else { return }
     guard Typer.isTrusted(prompt: true) else { return }
     busy = true
-    let reason = "type your security key PIN into \(info.appName)"
+    let reason = "type your security key PIN into \(info.rule?.name ?? info.appName)"
     Task { [weak self] in
       guard let self, case (var pin, let session)? = await self.unlock(reason: reason) else {
         return
