@@ -28,6 +28,8 @@ The app should be signed with the release certificate (ECDSA P-384), whose SHA-2
 cd "$(mktemp -d)" && codesign -d --extract-certificates /Applications/TouchPIN.app && shasum -a 256 codesign0
 ```
 
+Code signing itself can't be post-quantum yet: Apple's code signatures and GitHub's attestations (Sigstore, ECDSA P-256) are classical. To rotate the certificate, run `scripts/generate-signing-cert.sh` and keep an offline backup of `SIGNING_IDENTITY_PEM_BASE64`; every user then grants Accessibility once more.
+
 ### From source
 
 Xcode 27.2+. Open `TouchPIN.xcodeproj` and run, or:
@@ -67,9 +69,11 @@ The field must be a password field, outside web pages, and the only text field i
 
 ## Security
 
-- New or changed rules fill nothing until approved with Touch ID, even if edited outside the app. Changing the PIN resets approvals.
-- The PIN is encrypted with a Secure Enclave key gated by `biometryCurrentSet` (ECDH → HKDF-SHA256 → AES-GCM) in `pin.json` (mode 600), next to `rules.json`.
-- Approvals are encrypted in the same file; tampering resets them.
+- New or changed rules fill nothing until approved with Touch ID, even if edited outside the app. Changing the PIN resets approvals; deleting a rule revokes its approval.
+- The PIN is encrypted under two Secure Enclave keys gated by `biometryCurrentSet`, so it stays safe unless both are broken: P-256 ECDH and post-quantum ML-KEM-1024 → HKDF-SHA384 over both secrets and every public value → AES-256-GCM, with the key material authenticated as well. It is stored in `pin.json` (mode 600), next to `rules.json`.
+- Approvals are encrypted in the same file and bound to the sealed PIN; tampering resets them. A keychain item records which `pin.json` and which copy of the approvals are current, so restoring an older copy resets approvals, or asks you to set the PIN again.
+- Pins stored by 1.0.x use an older format: set the PIN again after upgrading.
+- Signed programs are recognized by their cdhash (SHA-256 cut to 160 bits, the kernel's code identity); unsigned programs and scripts by the SHA-256 of their file.
 - Programs started with variables that load other code (`DYLD_*`, `PYTHONPATH`, `NODE_OPTIONS`, `BASH_ENV`, `SSH_SK_PROVIDER`, …) aren't filled. macOS hides the environment of its own programs (`/bin/zsh`, `osascript`, `/usr/bin/ssh`); those ignore `DYLD_*`, but shell startup variables can't be checked for them.
 - Scripts, unsigned programs and links to them that changed after the program started aren't filled: it may have run another version.
 - Hardened runtime, PIN wiped after use, no password fallback.

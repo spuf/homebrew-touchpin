@@ -223,7 +223,15 @@ struct Program: Codable, Hashable {
 
   var shortHash: String {
     guard let colon = hash.firstIndex(of: ":") else { return String(hash.prefix(12)) }
-    return hash[..<colon] + ":" + hash[hash.index(after: colon)...].prefix(12)
+    // A cdhash is SHA-256 cut to 160 bits, not SHA-1.
+    let kind = hash[..<colon] == "cdhash" ? "cdhash-sha256/160" : hash[..<colon]
+    return kind + ":" + hash[hash.index(after: colon)...].prefix(12)
+  }
+
+  /// The rule this entry approves, if it is a rule's entry.
+  var ruleID: UUID? {
+    guard kind == "rule", path.hasPrefix("rule:") else { return nil }
+    return UUID(uuidString: String(path.dropFirst(5)))
   }
 
   var summary: String { shortHash + (detail.map { " (\($0))" } ?? "") }
@@ -346,7 +354,8 @@ enum Fingerprint {
 
 enum PinVault {
   enum VaultError: LocalizedError {
-    case noSecureEnclave, notSet, corrupt, accessControl, changed, invalidLength
+    case noSecureEnclave, notSet, corrupt, accessControl, changed, invalidLength, outdated,
+      replaced
     var errorDescription: String? {
       switch self {
       case .invalidLength: return PinVault.lengthRule
@@ -355,17 +364,61 @@ enum PinVault {
       case .corrupt: return "Stored PIN data is unreadable."
       case .accessControl: return "Could not create Touch ID access control."
       case .changed: return "The stored PIN was changed in the meantime."
+      case .outdated: return "The stored PIN uses an older format."
+      case .replaced: return "The stored PIN data was replaced or restored from an older copy."
       }
     }
-    var recoverySuggestion: String? { self == .corrupt ? "Set the PIN again." : nil }
+    var recoverySuggestion: String? {
+      switch self {
+      case .corrupt, .outdated, .replaced: "Set the PIN again."
+      default: nil
+      }
+    }
   }
 
+  static let version = 3
+
+  /// The PIN is sealed under a key that needs both Secure Enclave keys: P-256 ECDH and
+  /// ML-KEM-1024, so it stays safe unless both are broken.
   struct Blob: Codable, Sendable {
     let version: Int
-    let seKey: Data
+    /// Secure Enclave P-256 key agreement key, wrapped.
+    let ecKey: Data
+    /// The ephemeral P-256 public key used with `ecKey`.
     let ephemeral: Data
+    /// Secure Enclave ML-KEM-1024 key, wrapped.
+    let kemKey: Data
+    let kemCiphertext: Data
     let sealed: Data
     let trusted: Data?
+
+    /// Everything the keys come from, authenticated together with the PIN.
+    var header: Data {
+      var d = Data("TouchPIN v\(PinVault.version)".utf8)
+      for part in [ecKey, ephemeral, kemKey, kemCiphertext] {
+        withUnsafeBytes(of: UInt32(part.count).bigEndian) { d.append(contentsOf: $0) }
+        d.append(part)
+      }
+      return d
+    }
+
+    /// Binds the trusted list to this exact sealed PIN.
+    var trustAAD: Data { header + Data(SHA384.hash(data: sealed)) }
+
+    /// Identifies this vault in the rollback guard.
+    var id: String { Fingerprint.hex(Data(SHA384.hash(data: header + sealed))) }
+
+    func with(sealed: Data? = nil, trusted: Data?) -> Blob {
+      Blob(
+        version: version, ecKey: ecKey, ephemeral: ephemeral, kemKey: kemKey,
+        kemCiphertext: kemCiphertext, sealed: sealed ?? self.sealed, trusted: trusted)
+    }
+  }
+
+  struct TrustList: Codable {
+    /// Must equal the rollback guard's, so an older copy of the list is not accepted.
+    let generation: UInt64
+    let programs: [Program]
   }
 
   struct Session: Sendable {
@@ -373,6 +426,13 @@ enum PinVault {
     let trustedUnreadable: Bool
     let trustKey: SymmetricKey
     let blob: Blob
+    /// The rollback guard's generation when unlocked.
+    let generation: UInt64
+  }
+
+  struct Keys {
+    let pin: SymmetricKey
+    let trust: SymmetricKey
   }
 
   /// Variable only so tests can point it elsewhere.
@@ -404,21 +464,31 @@ enum PinVault {
       throw VaultError.accessControl
     }
 
-    let seKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
+    let ecKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
+    let kemKey = try SecureEnclave.MLKEM1024.PrivateKey(accessControl: access)
     let ephemeral = P256.KeyAgreement.PrivateKey()
-    let shared = try ephemeral.sharedSecretFromKeyAgreement(with: seKey.publicKey)
-    let key = derive(shared, ephemeral: ephemeral.publicKey, se: seKey.publicKey, salt: pinSalt)
-    guard let sealed = try AES.GCM.seal(bytes, using: key).combined else {
-      throw VaultError.corrupt
-    }
+    let ecShared = try ephemeral.sharedSecretFromKeyAgreement(with: ecKey.publicKey)
+    let kem = try kemKey.publicKey.encapsulate()
 
-    let blob = Blob(
-      version: 1,
-      seKey: seKey.dataRepresentation,
+    let unsealed = Blob(
+      version: version,
+      ecKey: ecKey.dataRepresentation,
       ephemeral: ephemeral.publicKey.rawRepresentation,
-      sealed: sealed,
+      kemKey: kemKey.dataRepresentation,
+      kemCiphertext: kem.encapsulated,
+      sealed: Data(),
       trusted: nil)
+    let keys = derive(
+      kem: kem.sharedSecret, ec: ecShared,
+      transcript: transcript(unsealed, ecPublic: ecKey.publicKey, kemPublic: kemKey.publicKey))
+    guard
+      let sealed = try AES.GCM.seal(bytes, using: keys.pin, authenticating: unsealed.header)
+        .combined
+    else { throw VaultError.corrupt }
+
+    let blob = unsealed.with(sealed: sealed, trusted: nil)
     try write(blob)
+    try VaultGuard.save(.init(vault: blob.id, generation: 0, revokedRules: []))
   }
 
   private static func write(_ blob: Blob) throws {
@@ -432,14 +502,29 @@ enum PinVault {
     return data
   }
 
-  private static func loadBlob() throws -> Blob {
-    let blob = try JSONDecoder().decode(Blob.self, from: read())
-    guard blob.version == 1 || blob.version == 2 else { throw VaultError.corrupt }
+  static func loadBlob() throws -> Blob {
+    struct Versioned: Decodable { let version: Int }
+    let data = try read()
+    guard let found = try? JSONDecoder().decode(Versioned.self, from: data) else {
+      throw VaultError.corrupt
+    }
+    if found.version < version { throw VaultError.outdated }
+    guard found.version == version, let blob = try? JSONDecoder().decode(Blob.self, from: data)
+    else { throw VaultError.corrupt }
     return blob
   }
 
-  static func unlock(reason: String) async throws -> (pin: [UInt8], session: Session) {
+  /// The stored vault and its rollback guard, checked before asking for Touch ID.
+  static func loadChecked() throws -> (blob: Blob, guard: VaultGuard.Record) {
     let blob = try loadBlob()
+    guard let record = try VaultGuard.load(), record.vault == blob.id else {
+      throw VaultError.replaced
+    }
+    return (blob, record)
+  }
+
+  static func unlock(reason: String) async throws -> (pin: [UInt8], session: Session) {
+    let (blob, record) = try loadChecked()
 
     let context = LAContext()
     defer { context.invalidate() }
@@ -452,53 +537,68 @@ enum PinVault {
         localizedReason: reason)
     else { throw VaultError.corrupt }
 
-    let seKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(
-      dataRepresentation: blob.seKey, authenticationContext: context)
+    let ecKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(
+      dataRepresentation: blob.ecKey, authenticationContext: context)
+    let kemKey = try SecureEnclave.MLKEM1024.PrivateKey(
+      dataRepresentation: blob.kemKey, authenticationContext: context)
     let ephemeral = try P256.KeyAgreement.PublicKey(rawRepresentation: blob.ephemeral)
-    let shared = try seKey.sharedSecretFromKeyAgreement(with: ephemeral)
-    let key = derive(shared, ephemeral: ephemeral, se: seKey.publicKey, salt: pinSalt)
-    var plain = try AES.GCM.open(AES.GCM.SealedBox(combined: blob.sealed), using: key)
+    let ecShared = try ecKey.sharedSecretFromKeyAgreement(with: ephemeral)
+    let kemShared = try kemKey.decapsulate(blob.kemCiphertext)
+    let keys = derive(
+      kem: kemShared, ec: ecShared,
+      transcript: transcript(blob, ecPublic: ecKey.publicKey, kemPublic: kemKey.publicKey))
+
+    var plain = try AES.GCM.open(
+      AES.GCM.SealedBox(combined: blob.sealed), using: keys.pin, authenticating: blob.header)
     defer { plain.resetBytes(in: 0..<plain.count) }
     guard !plain.isEmpty else { throw VaultError.corrupt }
-    let trustKey = derive(shared, ephemeral: ephemeral, se: seKey.publicKey, salt: trustSalt)
-    var trusted: [Program] = []
-    var unreadable = false
-    if let data = blob.trusted {
-      if let box = try? AES.GCM.SealedBox(combined: data),
-        let json = try? AES.GCM.open(box, using: trustKey, authenticating: blob.sealed),
-        let list = try? JSONDecoder().decode([Program].self, from: json)
-      {
-        trusted = list
-      } else {
-        unreadable = true
-      }
-    }
+    let (trusted, unreadable) = readTrusted(blob, key: keys.trust, guard: record)
     let session = Session(
-      trusted: trusted, trustedUnreadable: unreadable, trustKey: trustKey, blob: blob)
+      trusted: trusted, trustedUnreadable: unreadable, trustKey: keys.trust, blob: blob,
+      generation: record.generation)
     return ([UInt8](plain), session)
   }
 
-  static func trust(_ programs: [Program], session: Session) throws {
+  /// The trusted programs, without approvals of deleted rules. Unreadable if damaged, or if it
+  /// is not the copy the rollback guard expects.
+  static func readTrusted(_ blob: Blob, key: SymmetricKey, guard record: VaultGuard.Record)
+    -> (programs: [Program], unreadable: Bool)
+  {
+    guard let data = blob.trusted else { return ([], record.generation != 0) }
+    guard let box = try? AES.GCM.SealedBox(combined: data),
+      let json = try? AES.GCM.open(box, using: key, authenticating: blob.trustAAD),
+      let list = try? JSONDecoder().decode(TrustList.self, from: json),
+      list.generation == record.generation
+    else { return ([], true) }
+    let revoked = Set(record.revokedRules)
+    return (list.programs.filter { $0.ruleID.map { !revoked.contains($0) } ?? true }, false)
+  }
+
+  /// Adds the programs, replacing earlier entries for the same paths. Approvals of rules that
+  /// were deleted or are not in `knownRules` are dropped.
+  static func trust(_ programs: [Program], session: Session, knownRules: Set<UUID>) throws {
     let blob = session.blob
     let current = try loadBlob()
-    guard current.seKey == blob.seKey, current.sealed == blob.sealed else {
-      throw VaultError.changed
-    }
+    guard current.id == blob.id, let record = try VaultGuard.load(), record.vault == blob.id,
+      record.generation == session.generation
+    else { throw VaultError.changed }
+
+    let revoked = Set(record.revokedRules)
     let paths = Set(programs.map(\.path))
-    let list = session.trusted.filter { !paths.contains($0.path) } + programs
-    let json = try JSONEncoder().encode(list)
+    let kept = session.trusted.filter { p in
+      guard !paths.contains(p.path) else { return false }
+      guard let id = p.ruleID else { return true }
+      return knownRules.contains(id) && !revoked.contains(id)
+    }
+    let list = TrustList(generation: record.generation + 1, programs: kept + programs)
     guard
       let sealed = try AES.GCM.seal(
-        json, using: session.trustKey,
-        authenticating: blob.sealed
+        JSONEncoder().encode(list), using: session.trustKey, authenticating: blob.trustAAD
       ).combined
-    else {
-      throw VaultError.corrupt
-    }
-    try write(
-      Blob(
-        version: 2, seKey: blob.seKey, ephemeral: blob.ephemeral, sealed: blob.sealed,
-        trusted: sealed))
+    else { throw VaultError.corrupt }
+    // File first: if the guard isn't updated, the generations differ and approvals reset.
+    try write(blob.with(trusted: sealed))
+    try VaultGuard.save(.init(vault: blob.id, generation: list.generation, revokedRules: []))
   }
 
   static func wipe<T: BitwiseCopyable>(_ bytes: inout [T]) {
@@ -510,22 +610,37 @@ enum PinVault {
 
   static func remove() throws {
     if isSet { try FileManager.default.removeItem(at: file) }
+    try VaultGuard.delete()
   }
 
-  private static let pinSalt = "TouchPIN v1"
-  private static let trustSalt = "TouchPIN trusted programs v1"
+  /// Every public value the shared secrets depend on.
+  static func transcript(
+    _ blob: Blob, ecPublic: P256.KeyAgreement.PublicKey, kemPublic: MLKEM1024.PublicKey
+  ) -> Data {
+    var h = SHA384()
+    h.update(data: blob.ephemeral)
+    h.update(data: ecPublic.rawRepresentation)
+    h.update(data: kemPublic.rawRepresentation)
+    h.update(data: blob.kemCiphertext)
+    return Data(h.finalize())
+  }
 
-  private static func derive(
-    _ shared: SharedSecret,
-    ephemeral: P256.KeyAgreement.PublicKey,
-    se: P256.KeyAgreement.PublicKey,
-    salt: String
-  ) -> SymmetricKey {
-    shared.hkdfDerivedSymmetricKey(
-      using: SHA256.self,
-      salt: Data(salt.utf8),
-      sharedInfo: ephemeral.rawRepresentation + se.rawRepresentation,
-      outputByteCount: 32)
+  private static func derive(kem: SymmetricKey, ec: SharedSecret, transcript: Data) -> Keys {
+    var ikm = kem.withUnsafeBytes { [UInt8]($0) }
+    ec.withUnsafeBytes { ikm.append(contentsOf: $0) }
+    defer { wipe(&ikm) }
+    return derive(ikm: ikm, transcript: transcript)
+  }
+
+  /// HKDF-SHA384 over ML-KEM secret ‖ ECDH secret, giving AES-256 keys.
+  static func derive(ikm: [UInt8], transcript: Data) -> Keys {
+    let input = SymmetricKey(data: ikm)
+    func key(_ label: String) -> SymmetricKey {
+      HKDF<SHA384>.deriveKey(
+        inputKeyMaterial: input, salt: Data(), info: Data(label.utf8) + transcript,
+        outputByteCount: 32)
+    }
+    return Keys(pin: key("TouchPIN v3 pin"), trust: key("TouchPIN v3 trust"))
   }
 }
 
@@ -533,6 +648,87 @@ extension PinVault.Session {
   func untrusted(_ programs: [Program]) -> [(program: Program, previous: Program?)] {
     let known = Dictionary(trusted.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
     return programs.compactMap { p in known[p.path]?.hash == p.hash ? nil : (p, known[p.path]) }
+  }
+}
+
+/// Remembers, outside pin.json, which vault and which copy of its trusted list are current, and
+/// which rules were deleted since. Restoring an older pin.json is then noticed.
+enum VaultGuard {
+  struct Record: Codable, Equatable, Sendable {
+    let vault: String
+    let generation: UInt64
+    let revokedRules: [UUID]
+  }
+
+  /// Variable only so tests can use memory instead of the keychain.
+  nonisolated(unsafe) static var store: any GuardStore = KeychainGuardStore()
+
+  /// Nil if missing or unreadable.
+  static func load() throws -> Record? {
+    guard let data = try store.load() else { return nil }
+    return try? JSONDecoder().decode(Record.self, from: data)
+  }
+
+  static func save(_ record: Record) throws {
+    try store.save(JSONEncoder().encode(record))
+  }
+
+  /// Makes the rule's approval invalid. Needs no Touch ID.
+  static func revoke(_ rule: UUID) throws {
+    guard let r = try load(), !r.revokedRules.contains(rule) else { return }
+    try save(.init(vault: r.vault, generation: r.generation, revokedRules: r.revokedRules + [rule]))
+  }
+
+  static func delete() throws { try store.delete() }
+}
+
+protocol GuardStore: Sendable {
+  func load() throws -> Data?
+  func save(_ data: Data) throws
+  func delete() throws
+}
+
+/// A login keychain item. Its default access list lets only TouchPIN read or change it silently,
+/// and every release is signed with the same certificate.
+struct KeychainGuardStore: GuardStore {
+  private var query: [String: Any] {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: "local.touchpin",
+      kSecAttrAccount as String: "vault-guard",
+    ]
+  }
+
+  func load() throws -> Data? {
+    var q = query
+    q[kSecReturnData as String] = true
+    q[kSecMatchLimit as String] = kSecMatchLimitOne
+    var result: CFTypeRef?
+    let status = SecItemCopyMatching(q as CFDictionary, &result)
+    if status == errSecItemNotFound { return nil }
+    try check(status)
+    return result as? Data
+  }
+
+  func save(_ data: Data) throws {
+    let status = SecItemUpdate(
+      query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+    guard status == errSecItemNotFound else { return try check(status) }
+    var q = query
+    q[kSecValueData as String] = data
+    q[kSecAttrLabel as String] = "TouchPIN vault guard"
+    try check(SecItemAdd(q as CFDictionary, nil))
+  }
+
+  func delete() throws {
+    let status = SecItemDelete(query as CFDictionary)
+    if status != errSecItemNotFound { try check(status) }
+  }
+
+  private func check(_ status: OSStatus) throws {
+    guard status == errSecSuccess else {
+      throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+    }
   }
 }
 
@@ -1096,9 +1292,12 @@ final class RuleStore {
   /// Set when the file exists but can't be used. No rule is active then.
   private(set) var loadProblem: String?
   private let file: URL
+  /// Called before a rule is deleted, so its approval can't be revived by restoring the file.
+  private let revoke: (UUID) throws -> Void
 
-  init(file: URL) {
+  init(file: URL, revoke: @escaping (UUID) throws -> Void = VaultGuard.revoke) {
     self.file = file
+    self.revoke = revoke
     reload()
   }
 
@@ -1141,6 +1340,8 @@ final class RuleStore {
   func delete(_ id: UUID) throws {
     reload()
     guard loadProblem == nil else { return }
+    // Revoke first: if writing then fails, the kept rule just needs approving again.
+    try revoke(id)
     try write(rules.filter { $0.id != id })
   }
 
@@ -1960,7 +2161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     else { return .declined }
 
     do {
-      try PinVault.trust(pending.map(\.program), session: session)
+      try PinVault.trust(
+        pending.map(\.program), session: session,
+        knownRules: Set(RuleStore.shared.rules.map(\.id)).union([rule.id]))
     } catch {
       showAlert("Could not save the trusted programs", error: error, hint: Self.nothingFilled)
       return .declined
