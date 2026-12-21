@@ -112,11 +112,13 @@ private func deadPID() throws -> pid_t {
   return p.processIdentifier
 }
 
+/// Like `Child`, with a clean environment, so the test runner's `DYLD_*` variables don't leak in.
 private func run(_ path: String, _ args: [String]) throws -> String {
   let p = Process()
   let out = Pipe()
   p.executableURL = URL(filePath: path)
   p.arguments = args
+  p.environment = ["PATH": "/usr/bin:/bin"]
   p.standardOutput = out
   p.standardError = FileHandle.nullDevice
   try p.run()
