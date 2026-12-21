@@ -67,7 +67,7 @@ jobs:
         env:
           P12_BASE64: ${{ secrets.SIGNING_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.SIGNING_P12_PASSWORD }}
-          # SHA-256 fingerprint of the "TouchPIN Release" certificate (ECDSA P-384).
+          # SHA-256 fingerprint of the release certificate (ECDSA P-384).
           # Checked before signing and in the signed app; any other certificate fails the release.
           CERT_SHA256: 641211E8BCB7730A6DD49080166A274ACE7528E1802E6350B57E5D6FE54BA66D
         run: |
