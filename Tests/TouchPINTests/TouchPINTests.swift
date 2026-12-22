@@ -27,10 +27,9 @@ private let ssh = Entry(
 
 private func rule(
   name: String = "Test", stack: [Entry] = [safari], container: String = kAXSheetRole,
-  text: String = "Enter the PIN", isRegex: Bool = false
+  text: String = "Enter the PIN"
 ) -> FieldRule {
-  FieldRule(
-    id: UUID(), name: name, stack: stack, container: container, text: text, isRegex: isRegex)
+  FieldRule(id: UUID(), name: name, stack: stack, container: container, text: text)
 }
 
 private final class MemoryGuardStore: GuardStore, @unchecked Sendable {
@@ -157,12 +156,12 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   @Test func acceptsValidRules() {
     #expect(rule().problem == nil)
     #expect(rule(stack: [osascript, askpass, ssh]).problem == nil)
-    #expect(rule(text: #"^Enter PIN for \S+ key"#, isRegex: true).problem == nil)
+    #expect(rule(text: #"^Enter PIN for \S+ key"#).problem == nil)
   }
 
   @Test func rejectsBadFields() {
     #expect(rule(name: " ").problem == "The name is empty.")
-    #expect(rule(text: " \n").problem == "The dialog text is empty.")
+    #expect(rule(text: " \n").problem == "The regular expression is empty.")
     #expect(rule(name: String(repeating: "n", count: 101)).problem?.contains("name") == true)
     #expect(rule(text: String(repeating: "a", count: 501)).problem != nil)
     #expect(rule(container: "AXGroup").problem == "The container is unknown.")
@@ -177,7 +176,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 
   @Test(arguments: ["(", ".*", "PIN|", "^"]) func rejectsBadRegex(_ pattern: String) {
-    #expect(rule(text: pattern, isRegex: true).problem != nil)
+    #expect(rule(text: pattern).problem != nil)
   }
 
   @Test func rejectsBadStacks() {
@@ -203,19 +202,29 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 }
 
 @Suite struct Matching {
-  @Test func plainTextIsContainedAndLiteral() {
-    let r = rule(text: "Enter PIN (and more) for")
+  @Test func escapedTextIsContainedAndLiteral() {
+    let r = rule(text: FieldRule.escape("Enter PIN\n(and more) for"))
     #expect(r.matches(text: "Please enter pin\n (and more)  for key"))
     #expect(!r.matches(text: "Enter PIN and more for key"))
-    #expect(!rule(text: " ").matches(text: "anything"))
-    #expect(r.textSummary == "contains “Enter PIN (and more) for”")
+    #expect(r.text == #"Enter PIN \(and more\) for"#)
+  }
+
+  @Test func escaping() {
+    let special = #"a\b*c?d+e[f]g(h)i{j}k^l$m|n.o/p-q #r &&"#
+    let r = rule(text: FieldRule.escape(special))
+    #expect(r.problem == nil && r.matches(text: "x \(special) y"))
+    #expect(FieldRule.escape("key ~/.ssh/id-sk: ") == #"key ~\/\.ssh\/id-sk:"#)
+    // Shortening never splits an escape.
+    let long = FieldRule.escape("a" + String(repeating: ".", count: 600))
+    #expect(long == "a" + String(repeating: #"\."#, count: 249))
+    #expect(rule(text: long).problem == nil)
   }
 
   @Test func regex() {
-    let r = rule(text: #"^Enter PIN for (ECDSA|ED25519)-SK key "#, isRegex: true)
+    let r = rule(text: #"^Enter PIN for (ECDSA|ED25519)-SK key "#)
     #expect(r.matches(text: "Enter PIN for ED25519-SK key /Users/me/.ssh/id: "))
     #expect(!r.matches(text: "Enter passphrase for key"))
-    #expect(!rule(text: "(", isRegex: true).matches(text: "("))
+    #expect(!rule(text: "(").matches(text: "("))
     #expect(r.textSummary.hasPrefix("matches regex"))
   }
 
@@ -260,7 +269,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   @Test func suggestsThePINText() {
     #expect(FieldRule.suggestedText(["A long title about spinning", "Your PIN"]) == "Your PIN")
     #expect(FieldRule.suggestedText(["OK", "Enter code"]) == "Enter code")
-    #expect(FieldRule.suggestedText([String(repeating: "a", count: 600)])?.count == 500)
+    #expect(FieldRule.suggestedText([String(repeating: "a", count: 600)])?.count == 600)
     #expect(FieldRule.suggestedText([]) == nil)
   }
 }
@@ -274,13 +283,11 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
     var text = original
     text.text = "Other"
-    var regex = original
-    regex.isRegex = true
     let stack = FieldRule(
       id: original.id, name: original.name,
       stack: [Entry(kind: .app, path: safari.path, requirement: nil)],
-      container: original.container, text: original.text, isRegex: false)
-    for changed in [text, regex, stack] {
+      container: original.container, text: original.text)
+    for changed in [text, stack] {
       #expect(changed.approval?.path == approved.path)
       #expect(changed.approval?.hash != approved.hash)
     }
@@ -335,9 +342,9 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
       from: inspection(
         stack: ProgramStack(programs: [
           .init(kind: .app, path: "/bin/sleep", probe: .process(pid: sleep.pid, kind: "app"))
-        ]), appName: "Sleepy\nApp", texts: ["Title", "Enter your PIN"]))
+        ]), appName: "Sleepy\nApp", texts: ["Title", "Enter your PIN (6 digits)"]))
     #expect(app.name == "Sleepy App")
-    #expect(app.text == "Enter your PIN" && !app.isRegex && app.container == kAXSheetRole)
+    #expect(app.text == #"Enter your PIN \(6 digits\)"# && app.container == kAXSheetRole)
     #expect(app.stack.count == 1 && app.stack[0].requirement?.contains("com.apple.sleep") == true)
     #expect(app.problem == nil)
 
@@ -672,11 +679,11 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
   @Test func invalidRuleIsKeptButNotActive() throws {
     let store = RuleStore(file: file, revoke: { _ in })
-    try store.save(rule(text: "(", isRegex: true))
+    try store.save(rule(text: "("))
     #expect(store.rules.count == 1 && store.active.isEmpty)
   }
 
-  @Test(arguments: ["{", "[]", #"{"version":2,"rules":[]}"#, #"{"version":1,"rules":[{}]}"#])
+  @Test(arguments: ["{", "[]", #"{"version":3,"rules":[]}"#, #"{"version":2,"rules":[{}]}"#])
   func unusableFileMeansNoRulesAndIsKept(_ json: String) throws {
     try PrivateFile.write(Data(json.utf8), to: file)
     let store = RuleStore(file: file, revoke: { _ in })
@@ -685,13 +692,25 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(try PrivateFile.read(file) == Data(json.utf8))
   }
 
+  @Test func oldRulesAreDiscarded() throws {
+    let old =
+      #"{"version":1,"rules":[{"id":"\#(UUID())","name":"Old","stack":[{"kind":"app","path":"/a"}],"#
+      + #""container":"AXSheet","text":"PIN","isRegex":true}]}"#
+    try PrivateFile.write(Data(old.utf8), to: file)
+    let store = RuleStore(file: file, revoke: { _ in })
+    #expect(store.rules.isEmpty && store.loadProblem == nil)
+    let r = rule()
+    try store.save(r)
+    #expect(RuleStore(file: file, revoke: { _ in }).rules == [r])
+  }
+
   @Test func duplicateIDsAreRefused() throws {
     let r = rule()
     struct Contents: Encodable {
       let version: Int
       let rules: [FieldRule]
     }
-    try PrivateFile.write(JSONEncoder().encode(Contents(version: 1, rules: [r, r])), to: file)
+    try PrivateFile.write(JSONEncoder().encode(Contents(version: 2, rules: [r, r])), to: file)
     #expect(RuleStore(file: file, revoke: { _ in }).loadProblem == "Two rules have the same id.")
   }
 
@@ -1190,7 +1209,6 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let fromDialog = RuleForm(r, seenTexts: ["Something else"])
     #expect(fromDialog.problem?.contains("doesn’t match") == true)
     #expect(RuleForm(r, seenTexts: ["Please Enter the PIN"]).problem == nil)
-    #expect(RuleForm(rule(isRegex: true), seenTexts: []).edited.isRegex)
 
     #expect(
       RuleForm.describe(r.stack)
@@ -1239,7 +1257,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     Typer.trustCheck = { _ in true }
     try Data().write(to: PinVault.file)
     try RuleStore.shared.save(rule(name: "Good"))
-    try RuleStore.shared.save(rule(name: "", text: "(", isRegex: true))
+    try RuleStore.shared.save(rule(name: "", text: "("))
     items = menu().items
     #expect(items[0].title == "Ready")
     #expect(items.contains { $0.title == "Change PIN…" })
@@ -1301,13 +1319,14 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(alerts[0].buttons.map(\.title) == ["Save", "Cancel", "Delete"])
 
     // An invalid rule is not saved: the problem is shown and the alert stays.
-    let bad = rule(name: "Bad", text: "(", isRegex: true)
+    let bad = rule(name: "Bad", text: "(")
     try store.save(bad)
     sender.representedObject = bad.id
     alerts = []
     answers = [.alertFirstButtonReturn, .alertSecondButtonReturn]
     delegate.editRule(sender)
-    #expect(alerts.count == 2 && alerts[0].informativeText.hasPrefix("The dialog text is not"))
+    #expect(
+      alerts.count == 2 && alerts[0].informativeText.hasPrefix("The regular expression is not"))
 
     answers = [.alertThirdButtonReturn]
     delegate.editRule(sender)

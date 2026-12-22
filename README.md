@@ -56,7 +56,7 @@ swift format lint --strict --recursive --parallel Package.swift App Sources Test
 ## Rules
 
 - **Programs** (fixed): the field's owner, the script it runs (for interpreters like `osascript`), and its parent unless `launchd`. So `ssh`, `ssh-add` and `ssh-agent` each need a rule. Homebrew version folders are ignored.
-- **Dialog text** (editable): text or a regex, ignoring case and line breaks. For ssh, drop the key path to match all keys.
+- **Dialog text** (editable): a regex, ignoring case and line breaks. Text taken from a field is escaped (`.` → `\.`). For ssh, drop the key path to match all keys.
 
 The field must be a password field, outside web pages, and the only text field in its window. Rules live in `~/Library/Application Support/TouchPIN/rules.json`.
 

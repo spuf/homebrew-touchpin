@@ -977,8 +977,8 @@ struct FieldRule: Codable, Equatable, Sendable {
   var name: String
   let stack: [Entry]
   let container: String
+  /// A regular expression, searched for in the dialog's texts.
   var text: String
-  var isRegex: Bool
 
   static let containers: Set<String> = [kAXSheetRole, kAXWindowRole, kAXPopoverRole, "AXDialog"]
   static let maxNameLength = 100
@@ -987,7 +987,7 @@ struct FieldRule: Codable, Equatable, Sendable {
 
   var problem: String? {
     if Self.normalize(name).isEmpty { return "The name is empty." }
-    if Self.normalize(text).isEmpty { return "The dialog text is empty." }
+    if Self.normalize(text).isEmpty { return "The regular expression is empty." }
     if name.count > Self.maxNameLength {
       return "The name is longer than \(Self.maxNameLength) characters."
     }
@@ -997,14 +997,10 @@ struct FieldRule: Codable, Equatable, Sendable {
       return "The rule has line breaks or invisible characters."
     }
     if text.count > Self.maxPatternLength {
-      return "The dialog text is longer than \(Self.maxPatternLength) characters."
+      return "The regular expression is longer than \(Self.maxPatternLength) characters."
     }
-    if isRegex {
-      guard let regex = Self.regex(text) else {
-        return "The dialog text is not a valid regular expression."
-      }
-      if Self.found(regex, in: "") { return "The regular expression matches any text." }
-    }
+    guard let regex = Self.regex(text) else { return "The regular expression is not valid." }
+    if Self.found(regex, in: "") { return "The regular expression matches any text." }
     if !Self.containers.contains(container) { return "The container is unknown." }
     let kinds = stack.map(\.kind)
     let valid: [[Entry.Kind]] = [
@@ -1027,9 +1023,7 @@ struct FieldRule: Codable, Equatable, Sendable {
 
   func matches(text candidate: String) -> Bool {
     let candidate = Self.normalize(candidate)
-    if isRegex { return Self.regex(text).map { Self.found($0, in: candidate) } ?? false }
-    let needle = Self.normalize(text)
-    return !needle.isEmpty && candidate.range(of: needle, options: .caseInsensitive) != nil
+    return Self.regex(text).map { Self.found($0, in: candidate) } ?? false
   }
 
   func matches(executable path: String?) -> Bool {
@@ -1053,7 +1047,7 @@ struct FieldRule: Codable, Equatable, Sendable {
       }
   }
 
-  var textSummary: String { (isRegex ? "matches regex" : "contains") + " “\(text)”" }
+  var textSummary: String { "matches regex “\(text)”" }
 
   /// The rule as a trusted-list entry, so a new or edited rule needs approval.
   var approval: Program? {
@@ -1072,6 +1066,16 @@ struct FieldRule: Codable, Equatable, Sendable {
     let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     let visible = line.unicodeScalars.filter { !unprintable.contains($0) }
     return String(String(String.UnicodeScalarView(visible)).prefix(maxTextLength))
+  }
+
+  /// A pattern that finds `text` literally, shortened to the allowed length.
+  static func escape(_ text: String) -> String {
+    var literal = normalize(text).prefix(maxPatternLength)
+    while true {
+      let pattern = NSRegularExpression.escapedPattern(for: String(literal))
+      if pattern.count <= maxPatternLength { return pattern }
+      literal.removeLast()
+    }
   }
 
   /// Homebrew's folders contain the version.
@@ -1207,17 +1211,14 @@ extension FieldRule {
         return Entry(kind: program.kind, path: program.path, requirement: requirement)
       },
       container: container,
-      text: text,
-      isRegex: false)
+      text: escape(text))
   }
 
   static func suggestedText(_ texts: [String]) -> String? {
-    let text =
-      texts.first {
-        $0.range(of: #"\bPIN\b"#, options: [.regularExpression, .caseInsensitive]) != nil
-      }
+    texts.first {
+      $0.range(of: #"\bPIN\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
       ?? texts.max { $0.count < $1.count }
-    return text.map { String($0.prefix(maxPatternLength)) }
   }
 }
 
@@ -1251,7 +1252,9 @@ extension FieldRule {
     do {
       guard let data = try PrivateFile.read(file) else { return }
       let contents = try JSONDecoder().decode(Contents.self, from: data)
-      guard contents.version == 1 else {
+      // Version 1 also had plain-text rules. It is discarded.
+      if contents.version == 1 { return }
+      guard contents.version == 2 else {
         loadProblem = "It has the unknown version \(contents.version)."
         return
       }
@@ -1290,7 +1293,7 @@ extension FieldRule {
   private func write(_ updated: [FieldRule]) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-    try PrivateFile.write(encoder.encode(Contents(version: 1, rules: updated)), to: file)
+    try PrivateFile.write(encoder.encode(Contents(version: 2, rules: updated)), to: file)
     rules = updated
     loadProblem = nil
   }
@@ -1508,7 +1511,6 @@ extension FieldRule {
   let view: NSView
   let nameField = NSTextField()
   private let textField = NSComboBox()
-  private let regexBox = NSButton(checkboxWithTitle: "Regular expression", target: nil, action: nil)
   private let rule: FieldRule
   private let seenTexts: [String]
 
@@ -1521,9 +1523,9 @@ extension FieldRule {
 
     nameField.stringValue = rule.name
     textField.stringValue = rule.text
-    textField.addItems(withObjectValues: seenTexts)
+    textField.addItems(withObjectValues: seenTexts.map(FieldRule.escape))
     textField.completes = false
-    regexBox.state = rule.isRegex ? .on : .off
+    textField.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
 
     let stack = NSTextField(wrappingLabelWithString: Self.describe(rule.stack))
     stack.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
@@ -1535,8 +1537,7 @@ extension FieldRule {
     let grid = NSGridView(views: [
       [label("Name:"), nameField],
       [label("Programs:"), stack],
-      [label("Dialog text:"), textField],
-      [NSGridCell.emptyContentView, regexBox],
+      [label("Dialog text (regex):"), textField],
     ])
     grid.rowSpacing = 8
     grid.columnSpacing = 8
@@ -1554,7 +1555,6 @@ extension FieldRule {
     var new = rule
     new.name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     new.text = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    new.isRegex = regexBox.state == .on
     return new
   }
 
@@ -1562,7 +1562,7 @@ extension FieldRule {
     let new = edited
     return new.problem
       ?? (seenTexts.isEmpty || seenTexts.contains(where: new.matches(text:))
-        ? nil : "The text doesn’t match the dialog.")
+        ? nil : "The regular expression doesn’t match the dialog.")
   }
 
   static func describe(_ stack: [FieldRule.Entry]) -> String {
@@ -1809,7 +1809,7 @@ extension FieldRule {
   @discardableResult func showRule(_ rule: FieldRule, seenTexts: [String]? = nil) -> Bool {
     let isNew = seenTexts != nil
     let intro =
-      "Fills the PIN when these programs show this text. You approve the rule on first use."
+      "Fills the PIN when these programs show text matching this regular expression. You approve the rule on first use."
     let form = RuleForm(rule, seenTexts: seenTexts ?? [])
     let alert = makeAlert(
       isNew ? "Add rule" : "Edit rule", intro,
