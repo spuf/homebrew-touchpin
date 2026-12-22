@@ -446,7 +446,6 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let child = try Child()
     let stack = ProgramStack(pid: child.pid)
     #expect(stack.problem == parentProblem())
-    #expect(stack.parentPID == getpid())
     #expect(stack.programs.map(\.kind) == [.app, .parent])
     #expect(stack.programs[0].path == "/bin/sleep")
   }
@@ -476,7 +475,6 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let stack = ProgramStack(pid: pid)
     #expect(Proc.parentPID(pid) == 1)
     #expect(stack.problem == nil)
-    #expect(stack.parentPID == nil)
     #expect(stack.programs.map(\.kind) == [.app])
   }
 
@@ -1103,14 +1101,14 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     var info = inspection(r)
     #expect(info.isSecure && info.scanOK)
     #expect(info.placed == [r] && info.recognized == [r])
-    #expect(info.rule == r && info.isPinPrompt && info.source == 42)
+    #expect(info.rule == r && info.isPinPrompt)
 
     let child = try Child()
     let withParent = PromptWatcher.Inspection(
       pid: child.pid, role: nil, subrole: kAXSecureTextFieldSubrole, appName: "", candidates: [r],
       stack: ProgramStack(pid: child.pid), containerRole: kAXSheetRole, fieldCount: 1, match: r,
       programs: [])
-    #expect(withParent.rule == nil && withParent.source == child.pid)
+    #expect(withParent.rule == nil)
 
     info.texts = ["Other"]
     #expect(info.recognized.isEmpty)
@@ -1120,7 +1118,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     info.containerRole = kAXSheetRole
     #expect(info.placed.isEmpty)
     info.fieldCount = 2
-    #expect(!info.scanOK && info.rule == nil && info.source == 42)
+    #expect(!info.scanOK && info.rule == nil)
   }
 
   @Test func inspectChecksTheProgramFirst() throws {
@@ -1157,11 +1155,17 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let el = AXUIElementCreateApplication(child.pid)
     w.markHandled(el)
     w.markHandled(el)
-    #expect(!w.filledRecently(7))
-    w.recordFill(from: 7)
-    #expect(w.filledRecently(7) && !w.filledRecently(8))
+
+    let now = Date()
+    w.recordFill(at: now - 31)
+    w.recordFill(at: now - 20)
+    w.recordFill(at: now - 10)
+    #expect(!w.filledTooOften(now: now))
+    w.recordFill(at: now)
+    #expect(w.filledTooOften(now: now) && w.filledTooOften(now: now + 9))
+    #expect(!w.filledTooOften(now: now + 10))
     w.forgetFills()
-    #expect(!w.filledRecently(7))
+    #expect(!w.filledTooOften(now: now))
 
     // A rule for the program in front makes the watcher follow its focus.
     let front = try #require(NSWorkspace.shared.frontmostApplication?.processIdentifier)
@@ -1559,8 +1563,11 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     Typer.trustCheck = { _ in true }
     delegate.unlockPIN = { _ in (Array("1234".utf8), session) }
 
-    // Asked again right after a fill: the user is asked first.
-    delegate.watcher.recordFill(from: info.source)
+    // The third fill in 30 seconds: the user is asked before the next one.
+    delegate.watcher.recordFill()
+    delegate.watcher.recordFill()
+    #expect(delegate.okToFill(info) && titles.isEmpty)
+    delegate.watcher.recordFill()
     answers = [.alertFirstButtonReturn]
     delegate.autoFill(target, info)
     #expect(titles == ["Fill the PIN again?"] && !delegate.busy)

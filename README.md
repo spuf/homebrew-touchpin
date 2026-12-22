@@ -51,7 +51,7 @@ swift format lint --strict --recursive --parallel Package.swift App Sources Test
 - **Auto-detect**: matching prompt → Touch ID → PIN typed (+ optional Return) → touch the key. The field must be empty.
 - **Type PIN**: types into the focused field; unknown fields ask first and never get Return.
 - **Copy PIN**: clipboard for 30 s, marked concealed.
-- A second prompt within 60 s asks first, to avoid PIN lockout.
+- After 3 fills within 30 s, the next prompt asks first, to avoid PIN lockout.
 
 ## Rules
 

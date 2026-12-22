@@ -1042,7 +1042,6 @@ struct ProgramStack {
   }
 
   private(set) var programs: [Running] = []
-  private(set) var parentPID: pid_t?
   private(set) var problem: String?
 
   init(programs: [Running]) { self.programs = programs }
@@ -1072,7 +1071,6 @@ struct ProgramStack {
       problem = problem ?? "The parent process could not be determined."
       return
     }
-    parentPID = parent
     programs.append(
       Running(kind: .parent, path: parentPath, probe: .process(pid: parent, kind: "parent")))
     problem = problem ?? Self.envProblem(parent, path: parentPath)
@@ -1277,7 +1275,6 @@ extension FieldRule {
       return match
     }
     var isPinPrompt: Bool { rule != nil }
-    var source: pid_t { rule == nil ? pid : stack.parentPID ?? pid }
   }
 
   var onPrompt: ((AXUIElement, Inspection) -> Void)?
@@ -1288,7 +1285,7 @@ extension FieldRule {
   private var fallback: Timer?
   private var handled: [AXUIElement] = []
   private var rejected: (element: AXUIElement, at: Date)?
-  private var lastFill: (source: pid_t, at: Date)?
+  private var fills: [Date] = []
   private static let recheck: TimeInterval = 2
   private static let ownPID = ProcessInfo.processInfo.processIdentifier
 
@@ -1344,10 +1341,14 @@ extension FieldRule {
     handled.append(el)
   }
 
-  func recordFill(from source: pid_t) { lastFill = (source, Date()) }
-  func forgetFills() { lastFill = nil }
-  func filledRecently(_ source: pid_t) -> Bool {
-    lastFill.map { $0.source == source && Date().timeIntervalSince($0.at) < 60 } ?? false
+  static let fillLimit = 3
+  static let fillWindow: TimeInterval = 30
+
+  func recordFill(at date: Date = Date()) { fills = fills.suffix(Self.fillLimit - 1) + [date] }
+  func forgetFills() { fills = [] }
+  /// Counts all programs together: every `ssh` run is a new process, but the key is the same.
+  func filledTooOften(now: Date = Date()) -> Bool {
+    fills.count { now.timeIntervalSince($0) < Self.fillWindow } >= Self.fillLimit
   }
 
   func tick() {
@@ -1883,18 +1884,20 @@ extension FieldRule {
   }
 
   func autoFill(_ el: AXUIElement, _ info: PromptWatcher.Inspection) {
-    let askedAgain = watcher.filledRecently(info.source)
+    let askedAgain = watcher.filledTooOften()
     guard okToFill(info) else { return }
     unlockAndType(info, target: el, reactivate: askedAgain)
   }
 
   func okToFill(_ info: PromptWatcher.Inspection) -> Bool {
-    !watcher.filledRecently(info.source)
+    !watcher.filledTooOften()
       || confirm(
         "Fill the PIN again?",
         """
-        \(info.appName) is asking again right after a fill. \
-        After 8 wrong PINs the security key must be reset.
+        \(info.appName) is asking for the PIN, which was already filled \
+        \(PromptWatcher.fillLimit) times in the last \(Int(PromptWatcher.fillWindow)) seconds. \
+        8 wrong PINs in a row block the security key. \
+        Only a reset unblocks it, and that erases its passkeys.
 
         If the PIN was rejected, cancel and choose Change PIN…
         """,
@@ -1941,7 +1944,7 @@ extension FieldRule {
         PinVault.wipe(&pin)
         self.busy = false
         switch outcome {
-        case .filled: if let prompt { self.watcher.recordFill(from: prompt.source) }
+        case .filled: if prompt != nil { self.watcher.recordFill() }
         case .focusLost: NSSound.beep()
         case .failed(let why):
           self.showAlert("Could not fill the PIN", why + "\n\nNothing was filled.")
