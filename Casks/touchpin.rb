@@ -29,5 +29,6 @@ cask "touchpin" do
   caveats <<~EOS
     On first launch, grant access in System Settings > Privacy & Security >
     System & App Protection Override ("Accessibility" before macOS 27.3).
+    If macOS asks which apps to control, choose Override System Protections.
   EOS
 end

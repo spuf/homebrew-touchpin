@@ -12,6 +12,8 @@ brew install --cask spuf/touchpin/touchpin
 
 On first launch, store your PIN, grant access in System Settings → Privacy & Security → **System & App Protection Override** (**Accessibility** before macOS 27.3), and add rules.
 
+macOS 27.3 then asks which apps TouchPIN may control. Choose **Override System Protections**: prompts can come from any program. With **Choose Apps**, TouchPIN can't see prompts from apps you didn't choose.
+
 TouchPIN is self-signed (no Apple Developer ID), so the cask clears the quarantine flag.
 
 ### Verifying a release
@@ -30,7 +32,7 @@ cd "$(mktemp -d)" && codesign -d --extract-certificates /Applications/TouchPIN.a
 
 ### From source
 
-Xcode 27.2+. Open `TouchPIN.xcodeproj` and run, or:
+Xcode 27.3+. Open `TouchPIN.xcodeproj` and run, or:
 
 ```sh
 xcodebuild -scheme TouchPIN -configuration Release -derivedDataPath build/DerivedData build

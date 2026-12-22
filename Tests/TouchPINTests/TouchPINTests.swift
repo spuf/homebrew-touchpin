@@ -779,6 +779,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     VaultGuard.store = MemoryGuardStore()
     RuleStore.shared = RuleStore(file: dir.appending(path: "rules.json"))
     Typer.trustCheck = { _ in false }
+    Typer.allAppsCheck = { Typer.trustCheck($0) }
     delegate.focused = { nil }
     savedDefaults = Dictionary(
       uniqueKeysWithValues: ["pressReturn", "autoDetect"].map {
@@ -1252,7 +1253,11 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     try RuleStore.shared.save(rule(name: "Good"))
     try RuleStore.shared.save(rule(name: "", text: "("))
     items = menu().items
-    #expect(items[0].title == "Ready")
+    #expect(items[0].title == "Ready" && items[1].isSeparatorItem)
+    // "Choose Apps" on macOS 27.3.
+    Typer.allAppsCheck = { _ in false }
+    #expect(menu().items[1].title == "Allow All Apps…")
+    Typer.allAppsCheck = { _ in true }
     #expect(items.contains { $0.title == "Change PIN…" })
     #expect(items.first { $0.title == "Type PIN" }?.action != nil)
     #expect(items.first { $0.title == "Auto-detect" }?.subtitle == "1 rule")

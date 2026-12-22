@@ -869,6 +869,11 @@ enum KeyLayout {
 enum Typer {
   @discardableResult static func isTrusted(prompt: Bool) -> Bool { trustCheck(prompt) }
 
+  /// False if the user allowed only some apps ("Choose Apps", macOS 27.3). `isTrusted` is true then.
+  @discardableResult static func isTrustedForAllApps(prompt: Bool) -> Bool {
+    allAppsCheck(prompt)
+  }
+
   /// macOS 27.3 renamed the Accessibility list in System Settings.
   static func permissionName(
     on version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
@@ -880,6 +885,16 @@ enum Typer {
   /// Variable only for tests.
   nonisolated(unsafe) static var trustCheck: (Bool) -> Bool = { prompt in
     AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": prompt] as CFDictionary)
+  }
+
+  /// Variable only for tests.
+  nonisolated(unsafe) static var allAppsCheck: (Bool) -> Bool = { prompt in
+    guard #available(macOS 27.3, *) else { return trustCheck(prompt) }
+    return AXIsProcessTrustedWithOptions(
+      [
+        "AXTrustedCheckOptionPrompt": prompt,
+        kAXTrustedCheckOptionTargetBundleIdentifier as String: kAXTrustedCheckTargetAllApplications,
+      ] as CFDictionary)
   }
 
   enum Outcome {
@@ -1684,6 +1699,12 @@ extension FieldRule {
       .separator(),
       quit,
     ]
+    if Typer.isTrusted(prompt: false), !Typer.isTrustedForAllApps(prompt: false) {
+      menu.insertItem(
+        item(
+          "Allow All Apps…", #selector(openAccessibility), symbol: "exclamationmark.triangle.fill",
+          subtitle: "Prompts in other apps aren’t seen"), at: 1)
+    }
   }
 
   static func truncated(_ text: String, to limit: Int) -> String {
@@ -2132,7 +2153,7 @@ extension FieldRule {
   }
 
   @objc func openAccessibility() {
-    Typer.isTrusted(prompt: true)
+    Typer.isTrustedForAllApps(prompt: true)
     let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
     NSWorkspace.shared.open(URL(string: url)!)
   }
