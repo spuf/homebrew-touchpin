@@ -376,15 +376,15 @@ enum PinVault {
     }
   }
 
-  static let version = 3
+  static let version = 4
 
-  /// The PIN is sealed under a key that needs both Secure Enclave keys: P-256 ECDH and
-  /// ML-KEM-1024, so it stays safe unless both are broken.
+  /// The PIN is sealed with HPKE (RFC 9180) to the P-256 key, with the ML-KEM-1024 secret as
+  /// pre-shared key, so it stays safe unless both are broken.
   struct Blob: Codable, Sendable {
     let version: Int
     /// Secure Enclave P-256 key agreement key, wrapped.
     let ecKey: Data
-    /// The ephemeral P-256 public key used with `ecKey`.
+    /// HPKE's encapsulated key.
     let ephemeral: Data
     /// Secure Enclave ML-KEM-1024 key, wrapped.
     let kemKey: Data
@@ -430,11 +430,6 @@ enum PinVault {
     let generation: UInt64
   }
 
-  struct Keys {
-    let pin: SymmetricKey
-    let trust: SymmetricKey
-  }
-
   /// Variable only so tests can point it elsewhere.
   nonisolated(unsafe) static var file = PrivateFile.directory.appending(path: "pin.json")
 
@@ -466,29 +461,41 @@ enum PinVault {
 
     let ecKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
     let kemKey = try SecureEnclave.MLKEM1024.PrivateKey(accessControl: access)
-    let ephemeral = P256.KeyAgreement.PrivateKey()
-    let ecShared = try ephemeral.sharedSecretFromKeyAgreement(with: ecKey.publicKey)
-    let kem = try kemKey.publicKey.encapsulate()
-
-    let unsealed = Blob(
-      version: version,
-      ecKey: ecKey.dataRepresentation,
-      ephemeral: ephemeral.publicKey.rawRepresentation,
-      kemKey: kemKey.dataRepresentation,
-      kemCiphertext: kem.encapsulated,
-      sealed: Data(),
-      trusted: nil)
-    let keys = derive(
-      kem: kem.sharedSecret, ec: ecShared,
-      transcript: transcript(unsealed, ecPublic: ecKey.publicKey, kemPublic: kemKey.publicKey))
-    guard
-      let sealed = try AES.GCM.seal(bytes, using: keys.pin, authenticating: unsealed.header)
-        .combined
-    else { throw VaultError.corrupt }
-
-    let blob = unsealed.with(sealed: sealed, trusted: nil)
+    let blob = try seal(
+      bytes, ecKey: ecKey.dataRepresentation, ecPublic: ecKey.publicKey,
+      kemKey: kemKey.dataRepresentation, kemPublic: kemKey.publicKey)
     try write(blob)
     try VaultGuard.save(.init(vault: blob.id, generation: 0, revokedRules: []))
+  }
+
+  private static let suite = HPKE.Ciphersuite.P256_SHA256_AES_GCM_256
+  private static let info = Data("TouchPIN v\(version)".utf8)
+
+  static func seal(
+    _ pin: Data, ecKey: Data, ecPublic: P256.KeyAgreement.PublicKey,
+    kemKey: Data, kemPublic: MLKEM1024.PublicKey
+  ) throws -> Blob {
+    let kem = try kemPublic.encapsulate()
+    var sender = try HPKE.Sender(
+      recipientKey: ecPublic, ciphersuite: suite, info: info,
+      presharedKey: kem.sharedSecret, presharedKeyIdentifier: kem.encapsulated)
+    let blob = Blob(
+      version: version, ecKey: ecKey, ephemeral: sender.encapsulatedKey, kemKey: kemKey,
+      kemCiphertext: kem.encapsulated, sealed: Data(), trusted: nil)
+    return blob.with(sealed: try sender.seal(pin, authenticating: blob.header), trusted: nil)
+  }
+
+  static func open(
+    _ blob: Blob, ecKey: some HPKEDiffieHellmanPrivateKey, kemKey: some KEMPrivateKey
+  ) throws -> (pin: Data, trustKey: SymmetricKey) {
+    var recipient = try HPKE.Recipient(
+      privateKey: ecKey, ciphersuite: suite, info: info, encapsulatedKey: blob.ephemeral,
+      presharedKey: kemKey.decapsulate(blob.kemCiphertext),
+      presharedKeyIdentifier: blob.kemCiphertext)
+    return (
+      try recipient.open(blob.sealed, authenticating: blob.header),
+      try recipient.exportSecret(context: Data("trust".utf8), outputByteCount: 32)
+    )
   }
 
   private static func write(_ blob: Blob) throws {
@@ -541,20 +548,12 @@ enum PinVault {
       dataRepresentation: blob.ecKey, authenticationContext: context)
     let kemKey = try SecureEnclave.MLKEM1024.PrivateKey(
       dataRepresentation: blob.kemKey, authenticationContext: context)
-    let ephemeral = try P256.KeyAgreement.PublicKey(rawRepresentation: blob.ephemeral)
-    let ecShared = try ecKey.sharedSecretFromKeyAgreement(with: ephemeral)
-    let kemShared = try kemKey.decapsulate(blob.kemCiphertext)
-    let keys = derive(
-      kem: kemShared, ec: ecShared,
-      transcript: transcript(blob, ecPublic: ecKey.publicKey, kemPublic: kemKey.publicKey))
-
-    var plain = try AES.GCM.open(
-      AES.GCM.SealedBox(combined: blob.sealed), using: keys.pin, authenticating: blob.header)
+    var (plain, trustKey) = try open(blob, ecKey: ecKey, kemKey: kemKey)
     defer { plain.resetBytes(in: 0..<plain.count) }
     guard !plain.isEmpty else { throw VaultError.corrupt }
-    let (trusted, unreadable) = readTrusted(blob, key: keys.trust, guard: record)
+    let (trusted, unreadable) = readTrusted(blob, key: trustKey, guard: record)
     let session = Session(
-      trusted: trusted, trustedUnreadable: unreadable, trustKey: keys.trust, blob: blob,
+      trusted: trusted, trustedUnreadable: unreadable, trustKey: trustKey, blob: blob,
       generation: record.generation)
     return ([UInt8](plain), session)
   }
@@ -611,36 +610,6 @@ enum PinVault {
   static func remove() throws {
     if isSet { try FileManager.default.removeItem(at: file) }
     try VaultGuard.delete()
-  }
-
-  /// Every public value the shared secrets depend on.
-  static func transcript(
-    _ blob: Blob, ecPublic: P256.KeyAgreement.PublicKey, kemPublic: MLKEM1024.PublicKey
-  ) -> Data {
-    var h = SHA384()
-    h.update(data: blob.ephemeral)
-    h.update(data: ecPublic.rawRepresentation)
-    h.update(data: kemPublic.rawRepresentation)
-    h.update(data: blob.kemCiphertext)
-    return Data(h.finalize())
-  }
-
-  private static func derive(kem: SymmetricKey, ec: SharedSecret, transcript: Data) -> Keys {
-    var ikm = kem.withUnsafeBytes { [UInt8]($0) }
-    ec.withUnsafeBytes { ikm.append(contentsOf: $0) }
-    defer { wipe(&ikm) }
-    return derive(ikm: ikm, transcript: transcript)
-  }
-
-  /// HKDF-SHA384 over ML-KEM secret ‖ ECDH secret, giving AES-256 keys.
-  static func derive(ikm: [UInt8], transcript: Data) -> Keys {
-    let input = SymmetricKey(data: ikm)
-    func key(_ label: String) -> SymmetricKey {
-      HKDF<SHA384>.deriveKey(
-        inputKeyMaterial: input, salt: Data(), info: Data(label.utf8) + transcript,
-        outputByteCount: 32)
-    }
-    return Keys(pin: key("TouchPIN v3 pin"), trust: key("TouchPIN v3 trust"))
   }
 }
 
@@ -1779,7 +1748,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(
       item(
         set ? "Change PIN…" : "Set PIN…", #selector(setPIN), symbol: "key",
-        subtitle: "Stored in the Secure Enclave", enabled: !busy))
+        subtitle: "Encrypted with the Secure Enclave", enabled: !busy))
     menu.addItem(item("Remove PIN…", #selector(removePIN), symbol: "trash", enabled: usable))
     menu.addItem(
       item("Press Return after PIN", #selector(toggleReturn), symbol: "return", on: pressReturn))

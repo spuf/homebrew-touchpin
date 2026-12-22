@@ -816,7 +816,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     -> PinVault.Blob
   {
     PinVault.Blob(
-      version: 3, ecKey: Data(ecKey.utf8), ephemeral: Data(ephemeral.utf8),
+      version: 4, ecKey: Data(ecKey.utf8), ephemeral: Data(ephemeral.utf8),
       kemKey: Data("kem".utf8), kemCiphertext: Data("ct".utf8), sealed: Data(sealed.utf8),
       trusted: nil)
   }
@@ -890,8 +890,9 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     for (json, expected) in [
       (#"{"version":1,"seKey":"","ephemeral":"","sealed":""}"#, PinVault.VaultError.outdated),
       (#"{"version":2,"seKey":"","ephemeral":"","sealed":"","trusted":""}"#, .outdated),
-      (#"{"version":3,"seKey":"","ephemeral":"","sealed":""}"#, .corrupt),
-      (#"{"version":4}"#, .corrupt),
+      (#"{"version":3}"#, .outdated),
+      (#"{"version":4,"ecKey":"","ephemeral":"","sealed":""}"#, .corrupt),
+      (#"{"version":5}"#, .corrupt),
       ("[]", .corrupt),
     ] {
       try PrivateFile.write(Data(json.utf8), to: PinVault.file)
@@ -916,38 +917,50 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   @Test(.enabled(if: canStorePIN)) func storesInTheSecureEnclave() throws {
     try PinVault.store(pin: "123456")
     let blob = try storedBlob()
-    #expect(blob.version == 3 && blob.trusted == nil && !blob.sealed.isEmpty)
-    #expect(blob.ephemeral.count == 64 && blob.kemCiphertext.count == 1568)
+    #expect(blob.version == 4 && blob.trusted == nil && !blob.sealed.isEmpty)
+    #expect(blob.ephemeral.count == 65 && blob.kemCiphertext.count == 1568)
     #expect(!blob.sealed.contains(Data("123456".utf8)))
     #expect(try VaultGuard.load() == .init(vault: blob.id, generation: 0, revokedRules: []))
   }
 
-  @Test func keysDependOnEverythingAndTheHeaderIsAuthenticated() throws {
-    let ikm = [UInt8](repeating: 7, count: 64)
-    let blob = fakeBlob()
-    let transcript = Data(SHA384.hash(data: blob.header))
-    let keys = PinVault.derive(ikm: ikm, transcript: transcript)
-    #expect(bytes(keys.pin).count == 32)
-    #expect(bytes(keys.pin) == bytes(PinVault.derive(ikm: ikm, transcript: transcript).pin))
-    #expect(bytes(keys.pin) != bytes(keys.trust))
-    var otherIKM = ikm
-    otherIKM[63] = 8
-    #expect(bytes(keys.pin) != bytes(PinVault.derive(ikm: otherIKM, transcript: transcript).pin))
-    #expect(bytes(keys.pin) != bytes(PinVault.derive(ikm: ikm, transcript: Data()).pin))
+  @Test func onlyBothKeysOpenAnUnchangedVault() throws {
+    let pin = Data("123456".utf8)
+    let ec = P256.KeyAgreement.PrivateKey()
+    let kem = try MLKEM1024.PrivateKey()
+    func seal() throws -> PinVault.Blob {
+      try PinVault.seal(
+        pin, ecKey: Data("ec".utf8), ecPublic: ec.publicKey,
+        kemKey: Data("kem".utf8), kemPublic: kem.publicKey)
+    }
+    let blob = try seal()
+    let opened = try PinVault.open(blob, ecKey: ec, kemKey: kem)
+    #expect(opened.pin == pin && bytes(opened.trustKey).count == 32)
+    #expect(try PinVault.open(blob, ecKey: ec, kemKey: kem).trustKey == opened.trustKey)
 
-    let sealed = try #require(
-      try AES.GCM.seal(Data("1234".utf8), using: keys.pin, authenticating: blob.header).combined)
-    let box = try AES.GCM.SealedBox(combined: sealed)
-    #expect(
-      try AES.GCM.open(box, using: keys.pin, authenticating: blob.header) == Data("1234".utf8))
-    let swapped = fakeBlob(ephemeral: "other")
     #expect(throws: (any Error).self) {
-      try AES.GCM.open(box, using: keys.pin, authenticating: swapped.header)
+      try PinVault.open(blob, ecKey: P256.KeyAgreement.PrivateKey(), kemKey: kem)
+    }
+    #expect(throws: (any Error).self) {
+      try PinVault.open(blob, ecKey: ec, kemKey: MLKEM1024.PrivateKey())
+    }
+    let other = try seal()
+    #expect(try PinVault.open(other, ecKey: ec, kemKey: kem).trustKey != opened.trustKey)
+    for field in ["ecKey", "ephemeral", "kemKey", "kemCiphertext", "sealed"] {
+      var json = try #require(
+        try JSONSerialization.jsonObject(with: JSONEncoder().encode(blob)) as? [String: Any])
+      let swapped = try #require(
+        try JSONSerialization.jsonObject(with: JSONEncoder().encode(other)) as? [String: Any])
+      json[field] = field.hasSuffix("Key") ? "AAAA" : swapped[field]
+      let changed = try JSONDecoder().decode(
+        PinVault.Blob.self, from: JSONSerialization.data(withJSONObject: json))
+      #expect(throws: (any Error).self, "\(field)") {
+        try PinVault.open(changed, ecKey: ec, kemKey: kem)
+      }
     }
     // Fields are length-prefixed, so moving bytes from one to the next changes the header.
     #expect(
       fakeBlob(ecKey: "ab", ephemeral: "c").header != fakeBlob(ecKey: "a", ephemeral: "bc").header)
-    #expect(blob.id != fakeBlob(sealed: "other").id && blob.id.count == 96)
+    #expect(blob.id != fakeBlob().id && blob.id.count == 96)
   }
 
   @Test func trustAddsAndReplacesPrograms() throws {
@@ -965,7 +978,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
     try PinVault.trust([newA], session: session, knownRules: [])
     let blob = try storedBlob()
-    #expect(blob.version == 3 && blob.id == session.blob.id)
+    #expect(blob.version == 4 && blob.id == session.blob.id)
     let list = try trustList(blob, key: key)
     #expect(list.generation == 1 && list.programs == [b, newA])
     #expect(try VaultGuard.load() == .init(vault: blob.id, generation: 1, revokedRules: []))
