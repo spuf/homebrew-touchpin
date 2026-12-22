@@ -358,7 +358,7 @@ enum PinVault {
     }
   }
 
-  static let version = 4
+  static let version = 5
 
   /// HPKE (RFC 9180) to P-256 with an ML-KEM-1024 pre-shared key: safe unless both are broken.
   struct Blob: Codable, Sendable {
@@ -380,10 +380,7 @@ enum PinVault {
       return d
     }
 
-    /// Binds the trusted list to this exact sealed PIN.
-    var trustAAD: Data { header + Data(SHA384.hash(data: sealed)) }
-
-    var id: String { Fingerprint.hex(Data(SHA384.hash(data: header + sealed))) }
+    var id: String { Fingerprint.hex(Data(SHA256.hash(data: header + sealed))) }
 
     func with(sealed: Data? = nil, trusted: Data?) -> Blob {
       Blob(
@@ -531,7 +528,7 @@ enum PinVault {
   {
     guard let data = blob.trusted else { return ([], record.generation != 0) }
     guard let box = try? AES.GCM.SealedBox(combined: data),
-      let json = try? AES.GCM.open(box, using: key, authenticating: blob.trustAAD),
+      let json = try? AES.GCM.open(box, using: key),
       let list = try? JSONDecoder().decode(TrustList.self, from: json),
       list.generation == record.generation
     else { return ([], true) }
@@ -556,9 +553,7 @@ enum PinVault {
     }
     let list = TrustList(generation: record.generation + 1, programs: kept + programs)
     guard
-      let sealed = try AES.GCM.seal(
-        JSONEncoder().encode(list), using: session.trustKey, authenticating: blob.trustAAD
-      ).combined
+      let sealed = try AES.GCM.seal(JSONEncoder().encode(list), using: session.trustKey).combined
     else { throw VaultError.corrupt }
     // File first: if the guard isn't updated, the generations differ and approvals reset.
     try write(blob.with(trusted: sealed))

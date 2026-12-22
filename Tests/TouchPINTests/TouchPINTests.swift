@@ -809,7 +809,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     -> PinVault.Blob
   {
     PinVault.Blob(
-      version: 4, ecKey: Data(ecKey.utf8), ephemeral: Data(ephemeral.utf8),
+      version: 5, ecKey: Data(ecKey.utf8), ephemeral: Data(ephemeral.utf8),
       kemKey: Data("kem".utf8), kemCiphertext: Data("ct".utf8), sealed: Data(sealed.utf8),
       trusted: nil)
   }
@@ -834,8 +834,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
   private func trustList(_ blob: PinVault.Blob, key: SymmetricKey) throws -> PinVault.TrustList {
     let json = try AES.GCM.open(
-      AES.GCM.SealedBox(combined: try #require(blob.trusted)), using: key,
-      authenticating: blob.trustAAD)
+      AES.GCM.SealedBox(combined: try #require(blob.trusted)), using: key)
     return try JSONDecoder().decode(PinVault.TrustList.self, from: json)
   }
 
@@ -883,8 +882,9 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
       (#"{"version":1,"seKey":"","ephemeral":"","sealed":""}"#, PinVault.VaultError.outdated),
       (#"{"version":2,"seKey":"","ephemeral":"","sealed":"","trusted":""}"#, .outdated),
       (#"{"version":3}"#, .outdated),
-      (#"{"version":4,"ecKey":"","ephemeral":"","sealed":""}"#, .corrupt),
-      (#"{"version":5}"#, .corrupt), ("[]", .corrupt),
+      (#"{"version":4}"#, .outdated),
+      (#"{"version":5,"ecKey":"","ephemeral":"","sealed":""}"#, .corrupt),
+      (#"{"version":6}"#, .corrupt), ("[]", .corrupt),
     ] {
       try PrivateFile.write(Data(json.utf8), to: PinVault.file)
       #expect(await unlockError() == expected, "\(json)")
@@ -908,7 +908,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   @Test(.enabled(if: canStorePIN)) func storesInTheSecureEnclave() throws {
     try PinVault.store(pin: "123456")
     let blob = try storedBlob()
-    #expect(blob.version == 4 && blob.trusted == nil && !blob.sealed.isEmpty)
+    #expect(blob.version == 5 && blob.trusted == nil && !blob.sealed.isEmpty)
     #expect(blob.ephemeral.count == 65 && blob.kemCiphertext.count == 1568)
     #expect(!blob.sealed.contains(Data("123456".utf8)))
     #expect(try VaultGuard.load() == .init(vault: blob.id, generation: 0, revokedRules: []))
@@ -951,7 +951,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     // Fields are length-prefixed, so moving bytes from one to the next changes the header.
     #expect(
       fakeBlob(ecKey: "ab", ephemeral: "c").header != fakeBlob(ecKey: "a", ephemeral: "bc").header)
-    #expect(blob.id != fakeBlob().id && blob.id.count == 96)
+    #expect(blob.id != fakeBlob().id && blob.id.count == 64)
   }
 
   @Test func trustAddsAndReplacesPrograms() throws {
@@ -969,7 +969,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
     try PinVault.trust([newA], session: session, knownRules: [])
     let blob = try storedBlob()
-    #expect(blob.version == 4 && blob.id == session.blob.id)
+    #expect(blob.version == 5 && blob.id == session.blob.id)
     let list = try trustList(blob, key: key)
     #expect(list.generation == 1 && list.programs == [b, newA])
     #expect(try VaultGuard.load() == .init(vault: blob.id, generation: 1, revokedRules: []))
@@ -1016,11 +1016,9 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(PinVault.readTrusted(try storedBlob(), key: key, guard: gen2) == ([a, b], false))
     // Restoring an older copy of the list.
     #expect(PinVault.readTrusted(first, key: key, guard: gen2) == ([], true))
-    // A wrong key, or the list moved next to another sealed PIN.
+    // A wrong key, such as another vault's.
     #expect(
       PinVault.readTrusted(first, key: SymmetricKey(size: .bits256), guard: gen1) == ([], true))
-    let moved = fakeBlob(sealed: "other").with(trusted: first.trusted)
-    #expect(PinVault.readTrusted(moved, key: key, guard: gen1) == ([], true))
   }
 
   @Test func deletedRulesLoseTheirApproval() throws {
