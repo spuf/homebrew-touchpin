@@ -1,6 +1,6 @@
 # TouchPIN
 
-Menu-bar app that types your YubiKey PIN after Touch ID, for prompts you add rules for (e.g. Safari's security-key sheet, `ssh-askpass`).
+Menu-bar app that types your PIN after Touch ID, for prompts you add rules for (e.g. Safari's security-key sheet, `ssh-askpass`).
 
 ## Install
 
@@ -68,7 +68,7 @@ The field must be a password field, outside web pages, and the only text field i
 - New or changed rules and programs fill nothing until you approve them with Touch ID and *Trust and Fill*. Changing the PIN resets approvals; deleting a rule revokes its approval.
 - Programs are recognized by code signature hash, unsigned programs and scripts by file SHA-256. Files changed after the program started aren't filled.
 - Programs started with variables that load other code (`DYLD_*`, `PYTHONPATH`, `NODE_OPTIONS`, …) aren't filled. macOS hides these for its own programs (`/bin/zsh`, `osascript`, `/usr/bin/ssh`), so shell startup variables can't be checked there.
-- The YubiKey still needs a touch.
+- The security key still needs a touch.
 
 Not covered: what an approved program reads (`~/.zshenv`, `~/.ssh/config`), `PATH`, or the folders above a script. Keep approved scripts where only an administrator can change them.
 

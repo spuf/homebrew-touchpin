@@ -1206,7 +1206,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let button = try #require(delegate.statusItem.button)
     #expect(button.toolTip == "TouchPIN — No PIN stored" && button.appearsDisabled)
     await until { !self.alerts.isEmpty }
-    #expect(titles == ["Store your YubiKey PIN"])
+    #expect(titles == ["Store your PIN"])
     #expect(NSApp.mainMenu?.items.first?.submenu?.title == "Edit")
 
     try Data().write(to: PinVault.file)
@@ -1405,7 +1405,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
     answers = [.alertSecondButtonReturn]
     delegate.setPIN()
-    #expect(titles == ["Store your YubiKey PIN"] && fields.count == 2)
+    #expect(titles == ["Store your PIN"] && fields.count == 2)
 
     // Mismatch, too short, then valid.
     var entries = [("1234", "5678"), ("12", "12"), ("123456", "123456")]
@@ -1477,7 +1477,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     delegate.busy = false
     answers = [.alertSecondButtonReturn]
     delegate.copyPIN()
-    #expect(titles == ["Store your YubiKey PIN"])
+    #expect(titles == ["Store your PIN"])
 
     try Data().write(to: PinVault.file)
     delegate.copyPIN()
@@ -1570,7 +1570,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     // No PIN: asks for one.
     answers = [.alertSecondButtonReturn]
     delegate.unlockAndType(info, target: target, reactivate: false)
-    #expect(titles == ["Store your YubiKey PIN"])
+    #expect(titles == ["Store your PIN"])
 
     // Not trusted for Accessibility.
     try Data().write(to: PinVault.file)

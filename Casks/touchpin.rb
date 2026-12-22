@@ -4,7 +4,7 @@ cask "touchpin" do
 
   url "https://github.com/spuf/homebrew-touchpin/releases/download/v#{version}/TouchPIN-#{version}.zip"
   name "TouchPIN"
-  desc "Menu-bar app that fills your YubiKey PIN after Touch ID"
+  desc "Menu-bar app that types your PIN after Touch ID"
   homepage "https://github.com/spuf/homebrew-touchpin"
 
   livecheck do

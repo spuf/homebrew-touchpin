@@ -411,7 +411,7 @@ enum PinVault {
 
   static var isSet: Bool { FileManager.default.fileExists(atPath: file.path) }
 
-  static let lengthRule = "A FIDO2 PIN is at least 4 characters and at most 63 bytes."
+  static let lengthRule = "A PIN is at least 4 characters and at most 63 bytes."
 
   static func lengthProblem(_ pin: String) -> String? {
     pin.unicodeScalars.count < 4 || pin.utf8.count > 63 ? lengthRule : nil
@@ -1895,7 +1895,7 @@ extension FieldRule {
         confirm(
           isApp ? "Type your PIN into \(info.appName)?" : "Type your PIN into this field?",
           why + """
-            \n\nOnly continue if this really is your security key's PIN prompt. \
+            \n\nOnly continue if this really is the prompt for your PIN. \
             Return is not pressed.
             """,
           action: "Type PIN")
@@ -1909,7 +1909,7 @@ extension FieldRule {
     busy = true
     Task { [weak self] in
       guard let self,
-        var (pin, _) = await self.unlock(reason: "copy your security key PIN to the clipboard")
+        var (pin, _) = await self.unlock(reason: "copy your PIN to the clipboard")
       else { return }
       self.busy = false
       let text = String(decoding: pin, as: UTF8.self)
@@ -1979,7 +1979,7 @@ extension FieldRule {
     guard canUnlock() else { return }
     guard Typer.isTrusted(prompt: true) else { return }
     busy = true
-    let reason = "type your security key PIN into \(info.rule?.name ?? info.appName)"
+    let reason = "type your PIN into \(info.rule?.name ?? info.appName)"
     Task { [weak self] in
       guard let self, case (var pin, let session)? = await self.unlock(reason: reason) else {
         return
@@ -2103,7 +2103,7 @@ extension FieldRule {
     guard !busy else { return }
     let first = NSSecureTextField(frame: NSRect(x: 0, y: 30, width: 240, height: 24))
     let second = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-    first.placeholderString = "YubiKey FIDO2 PIN"
+    first.placeholderString = "PIN"
     second.placeholderString = "Repeat PIN"
     let box = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 54))
     box.addSubview(first)
@@ -2112,7 +2112,7 @@ extension FieldRule {
     let intro =
       "Encrypted by the Secure Enclave, unlocked by Touch ID. Never leaves this Mac."
     let alert = makeAlert(
-      PinVault.isSet ? "Change stored PIN" : "Store your YubiKey PIN", intro,
+      PinVault.isSet ? "Change stored PIN" : "Store your PIN", intro,
       buttons: ["Save", "Cancel"])
     alert.accessoryView = box
     alert.window.initialFirstResponder = first
