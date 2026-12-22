@@ -716,7 +716,7 @@ enum AX {
     var pid: pid_t = 0
     return AXUIElementGetPid(el, &pid) == .success ? pid : nil
   }
-  /// Whether `el` stands for a whole app, not a field in it.
+  /// Whether `el` is a whole app, not a field in it.
   static func isApp(_ el: AXUIElement) -> Bool {
     pid(of: el).map { CFEqual(el, AXUIElementCreateApplication($0)) } ?? false
   }
@@ -802,7 +802,7 @@ enum AX {
   init(on target: AXUIElement, done: @escaping (Bool) -> Void) {
     self.target = target
     self.done = done
-    // Also polls, because some apps, such as terminals, send no focus notifications.
+    // Also polls: some apps, such as terminals, send no focus notifications.
     let deadline = Date(timeIntervalSinceNow: 2)
     let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
@@ -837,7 +837,7 @@ enum AX {
   }
 }
 
-/// Finds the keys that type a character in the current keyboard layout.
+/// The keys that type each character in the current layout.
 enum KeyLayout {
   struct Key: Equatable {
     let code: CGKeyCode
@@ -846,8 +846,7 @@ enum KeyLayout {
 
   @MainActor static func current() -> [Unicode.Scalar: Key] {
     guard let input = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-      let property = TISGetInputSourceProperty(
-        input, "TISPropertyUnicodeKeyLayoutData" as CFString)
+      let property = TISGetInputSourceProperty(input, "TISPropertyUnicodeKeyLayoutData" as CFString)
     else { return [:] }
     let data = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue() as Data
     return data.withUnsafeBytes { buf in
@@ -860,8 +859,8 @@ enum KeyLayout {
           var units = [UniChar](repeating: 0, count: 4)
           let status = UCKeyTranslate(
             layout, code, UInt16(kUCKeyActionDown), shift ? UInt32(shiftKey >> 8) : 0,
-            UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead,
-            units.count, &length, &units)
+            UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, units.count,
+            &length, &units)
           guard status == noErr, length == 1, let s = Unicode.Scalar(units[0]), keys[s] == nil
           else { continue }
           keys[s] = Key(code: code, shift: shift)
@@ -897,8 +896,7 @@ enum Typer {
   /// For an app element: whether the app is frontmost.
   static func isFocused(_ el: AXUIElement) -> Bool {
     if AX.isApp(el) { return AX.frontmostPID() == AX.pid(of: el) }
-    guard let focused = AX.focused() else { return false }
-    return CFEqual(focused, el)
+    return AX.focused().map { CFEqual($0, el) } ?? false
   }
 
   /// Adds to what the field already contains.
@@ -977,27 +975,25 @@ struct FieldRule: Codable, Equatable, Sendable {
   var name: String
   let stack: [Entry]
   let container: String
-  /// A regular expression, searched for in the dialog's texts.
+  /// A regex, searched for in the dialog's texts.
   var text: String
 
   static let containers: Set<String> = [kAXSheetRole, kAXWindowRole, kAXPopoverRole, "AXDialog"]
-  static let maxNameLength = 100
-  static let maxPatternLength = 500
-  static let maxTextLength = 1000
+  static let maxName = 100
+  static let maxPattern = 500
+  static let maxText = 1000
 
   var problem: String? {
     if Self.normalize(name).isEmpty { return "The name is empty." }
     if Self.normalize(text).isEmpty { return "The regular expression is empty." }
-    if name.count > Self.maxNameLength {
-      return "The name is longer than \(Self.maxNameLength) characters."
-    }
+    if name.count > Self.maxName { return "The name is longer than \(Self.maxName) characters." }
     // These must not fake the approval dialog's layout.
     for shown in [name, text] + stack.map(\.path)
     where shown.rangeOfCharacter(from: Self.unprintable) != nil {
       return "The rule has line breaks or invisible characters."
     }
-    if text.count > Self.maxPatternLength {
-      return "The regular expression is longer than \(Self.maxPatternLength) characters."
+    if text.count > Self.maxPattern {
+      return "The regular expression is longer than \(Self.maxPattern) characters."
     }
     guard let regex = Self.regex(text) else { return "The regular expression is not valid." }
     if Self.found(regex, in: "") { return "The regular expression matches any text." }
@@ -1065,15 +1061,15 @@ struct FieldRule: Codable, Equatable, Sendable {
   static func normalize(_ text: String) -> String {
     let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     let visible = line.unicodeScalars.filter { !unprintable.contains($0) }
-    return String(String(String.UnicodeScalarView(visible)).prefix(maxTextLength))
+    return String(String(String.UnicodeScalarView(visible)).prefix(maxText))
   }
 
-  /// A pattern that finds `text` literally, shortened to the allowed length.
+  /// Finds `text` literally; shortened to the allowed length.
   static func escape(_ text: String) -> String {
-    var literal = normalize(text).prefix(maxPatternLength)
+    var literal = normalize(text).prefix(maxPattern)
     while true {
       let pattern = NSRegularExpression.escapedPattern(for: String(literal))
-      if pattern.count <= maxPatternLength { return pattern }
+      if pattern.count <= maxPattern { return pattern }
       literal.removeLast()
     }
   }
@@ -1182,7 +1178,7 @@ extension FieldRule {
   /// Only name and text can be edited later.
   static func draft(from info: PromptWatcher.Inspection) throws -> FieldRule {
     func refuse(_ why: String) -> DraftError { .refused(why) }
-    guard !info.inWebContent else { throw refuse("The field is part of a web page.") }
+    guard !info.inWeb else { throw refuse("The field is part of a web page.") }
     guard info.isSecure else { throw refuse("The focused field is not a password field.") }
     guard let container = info.containerRole else {
       throw refuse("The field is not in a window or dialog.")
@@ -1204,7 +1200,7 @@ extension FieldRule {
       id: UUID(),
       name: String(
         normalize(script.map { ($0.path as NSString).lastPathComponent } ?? info.appName)
-          .prefix(maxNameLength)),
+          .prefix(maxName)),
       stack: info.stack.programs.map { program in
         var requirement: String?
         if case .process(let pid, _) = program.probe { requirement = Proc.requirement(of: pid) }
@@ -1252,7 +1248,7 @@ extension FieldRule {
     do {
       guard let data = try PrivateFile.read(file) else { return }
       let contents = try JSONDecoder().decode(Contents.self, from: data)
-      // Version 1 also had plain-text rules. It is discarded.
+      // Discarded: it also had plain-text rules.
       if contents.version == 1 { return }
       guard contents.version == 2 else {
         loadProblem = "It has the unknown version \(contents.version)."
@@ -1300,8 +1296,8 @@ extension FieldRule {
 }
 
 @MainActor final class PromptWatcher {
-  private static func candidates(_ executablePath: String?) -> [FieldRule] {
-    RuleStore.shared.active.filter { $0.matches(executable: executablePath) }
+  private static func candidates(_ exe: String?) -> [FieldRule] {
+    RuleStore.shared.active.filter { $0.matches(executable: exe) }
   }
 
   struct Inspection {
@@ -1311,7 +1307,7 @@ extension FieldRule {
     let appName: String
     let candidates: [FieldRule]
     let stack: ProgramStack
-    var inWebContent = false
+    var inWeb = false
     var containerRole: String?
     var fieldCount = 0
     var scanDone = true
@@ -1322,12 +1318,9 @@ extension FieldRule {
     var isSecure: Bool { AX.isSecureField(role: role, subrole: subrole) }
 
     // `inspect(stopEarly:)` gives up at the same stages.
-    var placed: [FieldRule] {
-      inWebContent ? [] : candidates.filter { $0.container == containerRole }
-    }
+    var placed: [FieldRule] { inWeb ? [] : candidates.filter { $0.container == containerRole } }
     var scanOK: Bool { fieldCount == 1 && scanDone }
-    var recognized: [FieldRule] { placed.filter { matchesText($0) } }
-    func matchesText(_ rule: FieldRule) -> Bool { texts.contains(where: rule.matches(text:)) }
+    var recognized: [FieldRule] { placed.filter { texts.contains(where: $0.matches(text:)) } }
 
     var rule: FieldRule? {
       guard let match, isSecure, scanOK, programs.count == match.stack.count else { return nil }
@@ -1400,14 +1393,11 @@ extension FieldRule {
     handled.append(el)
   }
 
-  static let fillLimit = 3
-  static let fillWindow: TimeInterval = 30
-
-  func recordFill(at date: Date = Date()) { fills = fills.suffix(Self.fillLimit - 1) + [date] }
+  func recordFill(at date: Date = Date()) { fills = fills.suffix(2) + [date] }
   func forgetFills() { fills = [] }
-  /// Counts all programs together: every `ssh` run is a new process, but the key is the same.
+  /// Counts all programs together: every `ssh` run is a new process.
   func filledTooOften(now: Date = Date()) -> Bool {
-    fills.count { now.timeIntervalSince($0) < Self.fillWindow } >= Self.fillLimit
+    fills.count { now.timeIntervalSince($0) < 30 } >= 3
   }
 
   func tick() {
@@ -1428,25 +1418,19 @@ extension FieldRule {
     onPrompt?(el, info)
   }
 
-  /// Chosen by the app itself, so only fit to show.
-  static func displayName(_ name: String?, pid: pid_t) -> String {
-    let name = FieldRule.normalize(name ?? "")
-    return name.isEmpty ? "pid \(pid)" : AppDelegate.truncated(name, to: 60)
-  }
-
   static func inspect(
     _ el: AXUIElement, kind: (role: String?, subrole: String?)? = nil, stopEarly: Bool = false
   ) -> Inspection? {
     guard let pid = AX.pid(of: el), pid != ownPID else { return nil }
-    let app = NSRunningApplication(processIdentifier: pid)
-    let exePath = Proc.exePath(pid)
-    let candidates = candidates(exePath)
+    let candidates = candidates(Proc.exePath(pid))
     if stopEarly && candidates.isEmpty { return nil }
     let kind = kind ?? AX.roleAndSubrole(el)
+    // Chosen by the app itself, so only fit to show.
+    let name = FieldRule.normalize(AX.app(of: el)?.localizedName ?? "")
     var info = Inspection(
       pid: pid, role: kind.role, subrole: kind.subrole,
-      appName: displayName(app?.localizedName, pid: pid), candidates: candidates,
-      stack: ProgramStack(pid: pid))
+      appName: name.isEmpty ? "pid \(pid)" : AppDelegate.truncated(name, to: 60),
+      candidates: candidates, stack: ProgramStack(pid: pid))
 
     var container: AXUIElement?
     var ancestor = AX.element(el, kAXParentAttribute)
@@ -1454,7 +1438,7 @@ extension FieldRule {
       guard let node = ancestor else { break }
       let (role, parent) = AX.roleAndParent(node)
       if role == "AXWebArea" {
-        info.inWebContent = true
+        info.inWeb = true
         if stopEarly { return nil }
       }
       if let role, FieldRule.containers.contains(role) {
@@ -1469,10 +1453,9 @@ extension FieldRule {
     var texts = AX.labels(el, role: kind.role)
     if let container {
       texts += AX.labels(container, role: info.containerRole)
-      let maxNodes = 400
       var queue: [AXUIElement] = []
       func enqueue(_ children: [AXUIElement]) {
-        let room = maxNodes - queue.count
+        let room = 400 - queue.count
         if children.count > room { info.scanDone = false }
         queue += children.prefix(room)
       }
@@ -1530,19 +1513,14 @@ extension FieldRule {
     stack.textColor = .secondaryLabelColor
     stack.lineBreakMode = .byCharWrapping
 
-    let labels = ["Name:", "Programs:", "Dialog text (regex):"].map {
-      NSTextField(labelWithString: $0)
-    }
+    let labels = ["Name:", "Programs:", "Dialog text (regex):"].map(
+      NSTextField.init(labelWithString:))
     let spacing: CGFloat = 8
     let labelWidth = labels.map { $0.fittingSize.width.rounded(.up) }.max()!
-    let fieldWidth = AppDelegate.alertContentWidth - labelWidth - spacing
+    let fieldWidth = AppDelegate.contentWidth - labelWidth - spacing
     stack.preferredMaxLayoutWidth = fieldWidth
 
-    let grid = NSGridView(views: [
-      [labels[0], nameField],
-      [labels[1], stack],
-      [labels[2], textField],
-    ])
+    let grid = NSGridView(views: zip(labels, [nameField, stack, textField]).map { [$0, $1] })
     grid.rowSpacing = spacing
     grid.columnSpacing = spacing
     grid.rowAlignment = .firstBaseline
@@ -1582,9 +1560,8 @@ extension FieldRule {
 }
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-  /// Every alert has an accessory view this wide, so all are 520 points wide,
-  /// like the system's alerts with long text.
-  static let alertContentWidth: CGFloat = 488
+  /// Makes every alert 520 points wide, like the system's alerts with long text.
+  static let contentWidth: CGFloat = 488
 
   var statusItem: NSStatusItem!
   let watcher = PromptWatcher()
@@ -1637,8 +1614,7 @@ extension FieldRule {
     edit.addItem(
       withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     let main = NSMenu()
-    main.addItem(NSMenuItem())
-    main.items[0].submenu = edit
+    main.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = edit
     return main
   }
 
@@ -1694,8 +1670,8 @@ extension FieldRule {
         "Type PIN", #selector(typePIN), symbol: "touchid",
         subtitle: "Into the focused field", enabled: usable),
       item(
-        "Copy PIN", #selector(copyPIN), symbol: "doc.on.doc",
-        subtitle: "Cleared after 30 s", enabled: usable),
+        "Copy PIN", #selector(copyPIN), symbol: "doc.on.doc", subtitle: "Cleared after 30 s",
+        enabled: usable),
       item(
         "Auto-detect", #selector(toggleAutoDetect), symbol: "eye",
         subtitle: count == 0 ? "No rules yet" : count == 1 ? "1 rule" : "\(count) rules",
@@ -1754,8 +1730,7 @@ extension FieldRule {
     guard Typer.isTrusted(prompt: false) else {
       return item(
         "Grant \(Typer.permissionName()) Permission…", #selector(openAccessibility),
-        symbol: "exclamationmark.triangle.fill",
-        subtitle: "Needed to fill the PIN")
+        symbol: "exclamationmark.triangle.fill", subtitle: "Needed to fill the PIN")
     }
     let color: NSColor =
       switch status {
@@ -1818,7 +1793,7 @@ extension FieldRule {
   @discardableResult func showRule(_ rule: FieldRule, seenTexts: [String]? = nil) -> Bool {
     let isNew = seenTexts != nil
     let intro =
-      "Fills the PIN when these programs show text matching this regular expression. You approve the rule on first use."
+      "Fills the PIN when these programs show matching text. You approve the rule on first use."
     let form = RuleForm(rule, seenTexts: seenTexts ?? [])
     let alert = makeAlert(
       isNew ? "Add rule" : "Edit rule", intro,
@@ -1850,13 +1825,12 @@ extension FieldRule {
   func saveRule(_ rule: FieldRule) -> Bool {
     let store = RuleStore.shared
     store.reload()
-    if let problem = store.loadProblem {
-      guard
-        confirm(
-          "Replace the rules file?",
-          "rules.json can’t be used. \(problem) Its rules will be lost.",
-          action: "Replace")
-      else { return false }
+    if let problem = store.loadProblem,
+      !confirm(
+        "Replace the rules file?", "rules.json can’t be used. \(problem) Its rules will be lost.",
+        action: "Replace")
+    {
+      return false
     }
     do {
       try store.save(rule)
@@ -1867,32 +1841,23 @@ extension FieldRule {
     }
   }
 
-  /// Many terminals don't tell which field is focused. Then the target is the whole app.
-  func typingTarget() -> AXUIElement? {
-    if let el = focused() { return el }
-    guard Typer.isTrusted(prompt: false) else { return nil }
-    return frontmostPID().map(AXUIElementCreateApplication)
-  }
-
   @objc func typePIN() {
-    guard let el = typingTarget(), let info = PromptWatcher.inspect(el) else {
-      showAlert(
-        "No field to fill", "Click into the PIN field, then choose Type PIN.")
-      return
-    }
+    // Many terminals don't tell which field is focused. Then the target is the whole app.
+    let app = Typer.isTrusted(prompt: false) ? frontmostPID : { nil }
+    guard let el = focused() ?? app().map(AXUIElementCreateApplication),
+      let info = PromptWatcher.inspect(el)
+    else { return showAlert("No field to fill", "Click into the PIN field, then choose Type PIN.") }
 
     if info.isPinPrompt {
       guard okToFill(info) else { return }
       watcher.markHandled(el)
     } else {
       let isApp = AX.isApp(el)
-      var why =
-        isApp
-        ? "\(info.appName) doesn’t tell which field is focused, like many terminals."
-        : "This field in \(info.appName) is not a recognized PIN prompt."
+      var why = "This field in \(info.appName) is not a recognized PIN prompt."
       if isApp {
-        why += " If no hidden PIN prompt is waiting, the PIN would be visible."
-      } else if info.inWebContent {
+        why =
+          "\(info.appName) doesn’t tell which field is focused. Without a hidden PIN prompt, the PIN would be visible."
+      } else if info.inWeb {
         why += " It is part of a web page."
       } else if !info.isSecure {
         why += " It is not a password field, so the PIN may be visible."
@@ -1904,8 +1869,7 @@ extension FieldRule {
         confirm(
           isApp ? "Type your PIN into \(info.appName)?" : "Type your PIN into this field?",
           why + """
-            \n\nOnly continue if this really is the prompt for your PIN. \
-            Return is not pressed.
+            \n\nOnly continue if this really is your PIN prompt. Return is not pressed.
             """,
           action: "Type PIN")
       else { return }
@@ -1917,8 +1881,7 @@ extension FieldRule {
     guard canUnlock() else { return }
     busy = true
     Task { [weak self] in
-      guard let self,
-        var (pin, _) = await self.unlock(reason: "copy your PIN to the clipboard")
+      guard let self, var (pin, _) = await self.unlock(reason: "copy your PIN to the clipboard")
       else { return }
       self.busy = false
       let text = String(decoding: pin, as: UTF8.self)
@@ -1974,9 +1937,8 @@ extension FieldRule {
         "Fill the PIN again?",
         """
         \(info.appName) is asking for the PIN, which was already filled \
-        \(PromptWatcher.fillLimit) times in the last \(Int(PromptWatcher.fillWindow)) seconds. \
-        8 wrong PINs in a row block the security key. \
-        Only a reset unblocks it, and that erases its passkeys.
+        3 times in the last 30 seconds. \
+        8 wrong PINs in a row block the security key until a reset, which erases its passkeys.
 
         If the PIN was rejected, cancel and choose Change PIN…
         """,
@@ -1985,8 +1947,7 @@ extension FieldRule {
 
   func unlockAndType(_ info: PromptWatcher.Inspection, target: AXUIElement, reactivate: Bool) {
     let prompt = info.isPinPrompt ? info : nil
-    guard canUnlock() else { return }
-    guard Typer.isTrusted(prompt: true) else { return }
+    guard canUnlock(), Typer.isTrusted(prompt: true) else { return }
     busy = true
     let reason = "type your PIN into \(info.rule?.name ?? info.appName)"
     Task { [weak self] in
@@ -2092,25 +2053,21 @@ extension FieldRule {
       switch la.code {
       case .userCancel, .systemCancel, .appCancel, .userFallback: return
       case .biometryLockout:
-        showAlert(
-          "Touch ID is locked",
-          "Unlock your Mac with your password, then try again.")
-        return
+        return showAlert(
+          "Touch ID is locked", "Unlock your Mac with your password, then try again.")
       case .biometryNotEnrolled, .biometryNotAvailable:
-        showAlert("Touch ID is not available", la.localizedDescription)
-        return
+        return showAlert("Touch ID is not available", la.localizedDescription)
       default: break
       }
     }
     showAlert(
       "Could not unlock the PIN", error: error,
-      hint: error is PinVault.VaultError
-        ? nil : "Changed your fingerprints? Set the PIN again.")
+      hint: error is PinVault.VaultError ? nil : "Changed your fingerprints? Set the PIN again.")
   }
 
   @objc func setPIN() {
     guard !busy else { return }
-    let width = Self.alertContentWidth
+    let width = Self.contentWidth
     let first = NSSecureTextField(frame: NSRect(x: 0, y: 30, width: width, height: 24))
     let second = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: width, height: 24))
     first.placeholderString = "PIN"
@@ -2119,11 +2076,9 @@ extension FieldRule {
     box.addSubview(first)
     box.addSubview(second)
 
-    let intro =
-      "Encrypted by the Secure Enclave, unlocked by Touch ID. Never leaves this Mac."
+    let intro = "Encrypted by the Secure Enclave, unlocked by Touch ID. Never leaves this Mac."
     let alert = makeAlert(
-      PinVault.isSet ? "Change stored PIN" : "Store your PIN", intro,
-      buttons: ["Save", "Cancel"])
+      PinVault.isSet ? "Change stored PIN" : "Store your PIN", intro, buttons: ["Save", "Cancel"])
     alert.accessoryView = box
     alert.window.initialFirstResponder = first
 
@@ -2148,8 +2103,7 @@ extension FieldRule {
   @objc func removePIN() {
     guard !busy,
       confirm(
-        "Remove the stored PIN?",
-        "TouchPIN can’t fill until you set it again.", action: "Remove")
+        "Remove the stored PIN?", "TouchPIN can’t fill until you set it again.", action: "Remove")
     else { return }
     do {
       try PinVault.remove()
@@ -2193,8 +2147,7 @@ extension FieldRule {
     a.messageText = title
     a.informativeText = text
     for b in buttons { a.addButton(withTitle: b) }
-    a.accessoryView = NSView(
-      frame: NSRect(x: 0, y: 0, width: Self.alertContentWidth, height: 0))
+    a.accessoryView = NSView(frame: NSRect(x: 0, y: 0, width: Self.contentWidth, height: 0))
     NSApp.activate(ignoringOtherApps: true)
     return a
   }

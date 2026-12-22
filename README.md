@@ -12,7 +12,7 @@ brew install --cask spuf/touchpin/touchpin
 
 On first launch, store your PIN, grant access in System Settings → Privacy & Security → **System & App Protection Override** (**Accessibility** before macOS 27.3), and add rules.
 
-TouchPIN is self-signed (no Apple Developer ID), so the cask clears the quarantine flag. All releases share one certificate, so access stays granted across upgrades.
+TouchPIN is self-signed (no Apple Developer ID), so the cask clears the quarantine flag.
 
 ### Verifying a release
 
@@ -49,9 +49,9 @@ swift format lint --strict --recursive --parallel Package.swift App Sources Test
 
 - **Rules → Add Rule from Focused Field in 3 s…**, then click into a prompt's PIN field. Click a rule to edit or delete it.
 - **Auto-detect**: matching prompt → Touch ID → PIN typed (+ optional Return) → touch the key. The field must be empty.
-- **Type PIN**: types into the focused field; unknown fields ask first and never get Return. Works in terminals too, e.g. at the `ssh` or `ykman` PIN prompt.
+- **Type PIN**: types into the focused field; unknown fields ask first and never get Return. Also works in terminals (`ssh`, `ykman`).
 - **Copy PIN**: clipboard for 30 s, marked concealed.
-- After 3 fills within 30 s, the next prompt asks first, to avoid PIN lockout.
+- After 3 fills within 30 s, TouchPIN asks first, to avoid PIN lockout.
 
 ## Rules
 
@@ -64,7 +64,7 @@ The field must be a password field, outside web pages, and the only text field i
 
 - No dependencies, no network code.
 - The PIN is encrypted with [HPKE](https://www.rfc-editor.org/rfc/rfc9180) (P-256, AES-256-GCM) and a post-quantum ML-KEM-1024 pre-shared key. Both private keys stay in the Secure Enclave and need Touch ID, with no password fallback.
-- It is stored in `pin.json` (mode 600); a keychain item detects restored older copies. After upgrading from 1.1 or earlier, set the PIN again.
+- It is stored in `pin.json` (mode 600); a keychain item detects restored older copies.
 - New or changed rules and programs fill nothing until you approve them with Touch ID and *Trust and Fill*. Changing the PIN resets approvals; deleting a rule revokes its approval.
 - Programs are recognized by code signature hash, unsigned programs and scripts by file SHA-256. Files changed after the program started aren't filled.
 - Programs started with variables that load other code (`DYLD_*`, `PYTHONPATH`, `NODE_OPTIONS`, …) aren't filled. macOS hides these for its own programs (`/bin/zsh`, `osascript`, `/usr/bin/ssh`), so shell startup variables can't be checked there.

@@ -28,9 +28,7 @@ private let ssh = Entry(
 private func rule(
   name: String = "Test", stack: [Entry] = [safari], container: String = kAXSheetRole,
   text: String = "Enter the PIN"
-) -> FieldRule {
-  FieldRule(id: UUID(), name: name, stack: stack, container: container, text: text)
-}
+) -> FieldRule { FieldRule(id: UUID(), name: name, stack: stack, container: container, text: text) }
 
 private final class MemoryGuardStore: GuardStore, @unchecked Sendable {
   private let lock = NSLock()
@@ -297,20 +295,19 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 @Suite struct Draft {
   private func inspection(
     stack: ProgramStack, appName: String = "Sleep", role: String? = AX.secureRole,
-    inWebContent: Bool = false, container: String? = kAXSheetRole, complete: Bool = true,
-    fields: Int = 1, texts: [String] = ["Enter your PIN"]
+    inWeb: Bool = false, container: String? = kAXSheetRole, complete: Bool = true, fields: Int = 1,
+    texts: [String] = ["Enter your PIN"]
   ) -> PromptWatcher.Inspection {
     PromptWatcher.Inspection(
       pid: 1, role: role, subrole: nil, appName: appName, candidates: [], stack: stack,
-      inWebContent: inWebContent, containerRole: container, fieldCount: fields, scanDone: complete,
-      texts: texts)
+      inWeb: inWeb, containerRole: container, fieldCount: fields, scanDone: complete, texts: texts)
   }
 
   @Test func refusesUnsuitableFields() throws {
     let ok = live([(.app, "/bin/sleep")])
     let dead = ProgramStack(pid: try deadPID())
     let cases: [(PromptWatcher.Inspection, String)] = [
-      (inspection(stack: ok, inWebContent: true), "web page"),
+      (inspection(stack: ok, inWeb: true), "web page"),
       (inspection(stack: ok, role: kAXTextFieldRole), "not a password field"),
       (inspection(stack: ok, container: nil), "not in a window"),
       (inspection(stack: ok, complete: false), "too large"),
@@ -1133,7 +1130,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(info.recognized.isEmpty)
     info.containerRole = kAXWindowRole
     #expect(info.placed.isEmpty)
-    info.inWebContent = true
+    info.inWeb = true
     info.containerRole = kAXSheetRole
     #expect(info.placed.isEmpty)
     info.fieldCount = 2
@@ -1176,9 +1173,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     w.markHandled(el)
 
     let now = Date()
-    w.recordFill(at: now - 31)
-    w.recordFill(at: now - 20)
-    w.recordFill(at: now - 10)
+    for age in [31.0, 20, 10] { w.recordFill(at: now - age) }
     #expect(!w.filledTooOften(now: now))
     w.recordFill(at: now)
     #expect(w.filledTooOften(now: now) && w.filledTooOften(now: now + 9))
@@ -1413,11 +1408,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 
   @Test func alertsHaveOneWidth() {
-    var widths: [CGFloat] = []
-    edit = { alert in
-      alert.layout()
-      widths.append(alert.window.frame.width)
-    }
+    edit = { $0.layout() }
     answers = Array(repeating: .alertSecondButtonReturn, count: 6)
     delegate.showAlert("Short", "Text")
     delegate.showAlert("Long", String(repeating: "A long line of text. ", count: 60))
@@ -1425,7 +1416,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     delegate.setPIN()
     delegate.showRule(rule(name: "Rule", text: "PIN"))
     delegate.showRule(rule(name: "Rule", text: "PIN"), seenTexts: ["PIN"])
-    #expect(widths == Array(repeating: 520, count: 6))
+    #expect(alerts.map(\.window.frame.width) == Array(repeating: 520, count: 6))
   }
 
   @Test func setPIN() async throws {
