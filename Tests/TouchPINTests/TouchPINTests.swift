@@ -1355,6 +1355,44 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(titles == ["No field to fill"])
   }
 
+  @Test func typePINWithoutAFocusedFieldAsksForTheApp() throws {
+    let child = try Child()
+    delegate.focused = { nil }
+    delegate.frontmostPID = { child.pid }
+
+    // Without permission every app looks like this, so nothing is offered.
+    Typer.trustCheck = { _ in false }
+    delegate.typePIN()
+    #expect(titles == ["No field to fill"])
+
+    Typer.trustCheck = { _ in true }
+    answers = [.alertFirstButtonReturn]
+    delegate.typePIN()
+    #expect(titles.last == "Type your PIN into pid \(child.pid)?")
+    #expect(alerts.last?.informativeText.contains("Return is not pressed") == true)
+    #expect(!delegate.busy)
+
+    // TouchPIN itself is never a target.
+    delegate.frontmostPID = { getpid() }
+    delegate.typePIN()
+    #expect(titles.last == "No field to fill")
+  }
+
+  @Test func appElementsAreFocusedWhenFrontmost() throws {
+    let child = try Child()
+    let app = AXUIElementCreateApplication(child.pid)
+    #expect(AX.isApp(app) && !AX.isApp(AXUIElementCreateSystemWide()))
+    #expect(!Typer.isFocused(app))
+  }
+
+  @Test func keyLayoutFindsDigits() {
+    let keys = KeyLayout.current()
+    let digits = "0123456789".unicodeScalars.compactMap { keys[$0] }
+    #expect(digits.count == 10 && Set(digits.map(\.code)).count == 10)
+    // Digits share their keys on common layouts, with or without Shift.
+    #expect(keys["1"]?.code == 18 && keys["0"]?.code == 29)
+  }
+
   @Test func setPIN() async throws {
     var fields: [NSSecureTextField] = []
     edit = { alert in

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import CryptoKit
 import Foundation
 import LocalAuthentication
@@ -715,6 +716,15 @@ enum AX {
     var pid: pid_t = 0
     return AXUIElementGetPid(el, &pid) == .success ? pid : nil
   }
+  /// Whether `el` stands for a whole app, not a field in it.
+  static func isApp(_ el: AXUIElement) -> Bool {
+    pid(of: el).map { CFEqual(el, AXUIElementCreateApplication($0)) } ?? false
+  }
+  /// Asks the system first: NSWorkspace is only updated by the run loop.
+  static func frontmostPID() -> pid_t? {
+    element(systemWide, kAXFocusedApplicationAttribute).flatMap(pid(of:))
+      ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+  }
   static func app(of el: AXUIElement) -> NSRunningApplication? {
     pid(of: el).flatMap { NSRunningApplication(processIdentifier: $0) }
   }
@@ -792,8 +802,13 @@ enum AX {
   init(on target: AXUIElement, done: @escaping (Bool) -> Void) {
     self.target = target
     self.done = done
-    let t = Timer(timeInterval: 2, repeats: false) { [weak self] _ in
-      MainActor.assumeIsolated { self?.finish(false) }
+    // Also polls, because some apps, such as terminals, send no focus notifications.
+    let deadline = Date(timeIntervalSinceNow: 2)
+    let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.check()
+        if Date() >= deadline { self?.finish(false) }
+      }
     }
     RunLoop.main.add(t, forMode: .common)
     timer = t
@@ -822,6 +837,41 @@ enum AX {
   }
 }
 
+/// Finds the keys that type a character in the current keyboard layout.
+enum KeyLayout {
+  struct Key: Equatable {
+    let code: CGKeyCode
+    let shift: Bool
+  }
+
+  @MainActor static func current() -> [Unicode.Scalar: Key] {
+    guard let input = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+      let property = TISGetInputSourceProperty(
+        input, "TISPropertyUnicodeKeyLayoutData" as CFString)
+    else { return [:] }
+    let data = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue() as Data
+    return data.withUnsafeBytes { buf in
+      guard let layout = buf.bindMemory(to: UCKeyboardLayout.self).baseAddress else { return [:] }
+      var keys: [Unicode.Scalar: Key] = [:]
+      for shift in [false, true] {
+        for code in CGKeyCode(0)...50 {  // Without the keypad.
+          var dead: UInt32 = 0
+          var length = 0
+          var units = [UniChar](repeating: 0, count: 4)
+          let status = UCKeyTranslate(
+            layout, code, UInt16(kUCKeyActionDown), shift ? UInt32(shiftKey >> 8) : 0,
+            UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead,
+            units.count, &length, &units)
+          guard status == noErr, length == 1, let s = Unicode.Scalar(units[0]), keys[s] == nil
+          else { continue }
+          keys[s] = Key(code: code, shift: shift)
+        }
+      }
+      return keys
+    }
+  }
+}
+
 enum Typer {
   @discardableResult static func isTrusted(prompt: Bool) -> Bool { trustCheck(prompt) }
 
@@ -844,22 +894,28 @@ enum Typer {
     case focusLost
   }
 
+  /// For an app element: whether the app is frontmost.
   static func isFocused(_ el: AXUIElement) -> Bool {
+    if AX.isApp(el) { return AX.frontmostPID() == AX.pid(of: el) }
     guard let focused = AX.focused() else { return false }
     return CFEqual(focused, el)
   }
 
   /// Adds to what the field already contains.
-  static func type(_ pin: [UInt8], into el: AXUIElement, pressReturn: Bool) -> Outcome {
+  @MainActor static func type(_ pin: [UInt8], into el: AXUIElement, pressReturn: Bool) -> Outcome {
     guard var scalars = decode(pin) else {
       return .failed("The stored PIN is not valid text. Set the PIN again.")
     }
     defer { PinVault.wipe(&scalars) }
     let source = CGEventSource(stateID: .privateState)
+    let keys = KeyLayout.current()
     for s in scalars {
       guard isFocused(el) else { return .focusLost }
       var units = Array(s.utf16)
-      postKey(0, source: source) {
+      // Some terminals read the key code instead of the text.
+      let key = keys[s]
+      postKey(key?.code ?? 0, source: source) {
+        if key?.shift == true { $0.flags = .maskShift }
         $0.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
       }
       PinVault.wipe(&units)
@@ -1535,6 +1591,7 @@ extension FieldRule {
   }
   var focusWait: FocusWait?
   var focused: () -> AXUIElement? = AX.focused
+  var frontmostPID: () -> pid_t? = AX.frontmostPID
 
   var pressReturn: Bool {
     get { UserDefaults.standard.bool(forKey: "pressReturn") }
@@ -1801,8 +1858,15 @@ extension FieldRule {
     }
   }
 
+  /// Many terminals don't tell which field is focused. Then the target is the whole app.
+  func typingTarget() -> AXUIElement? {
+    if let el = focused() { return el }
+    guard Typer.isTrusted(prompt: false) else { return nil }
+    return frontmostPID().map(AXUIElementCreateApplication)
+  }
+
   @objc func typePIN() {
-    guard let el = focused(), let info = PromptWatcher.inspect(el) else {
+    guard let el = typingTarget(), let info = PromptWatcher.inspect(el) else {
       showAlert(
         "No field to fill", "Click into the PIN field, then choose Type PIN.")
       return
@@ -1812,18 +1876,24 @@ extension FieldRule {
       guard okToFill(info) else { return }
       watcher.markHandled(el)
     } else {
-      var why = "This field in \(info.appName) is not a recognized PIN prompt."
-      if info.inWebContent {
+      let isApp = AX.isApp(el)
+      var why =
+        isApp
+        ? "\(info.appName) doesn’t tell which field is focused, like many terminals."
+        : "This field in \(info.appName) is not a recognized PIN prompt."
+      if isApp {
+        why += " If no hidden PIN prompt is waiting, the PIN would be visible."
+      } else if info.inWebContent {
         why += " It is part of a web page."
       } else if !info.isSecure {
-        why += " It is not a password field, so the PIN would be visible."
+        why += " It is not a password field, so the PIN may be visible."
       } else if let problem = info.stack.problem {
         why += " " + problem
       }
       if let path = info.stack.programs.first?.path { why += "\n\nProgram: \(path)" }
       guard
         confirm(
-          "Type your PIN into this field?",
+          isApp ? "Type your PIN into \(info.appName)?" : "Type your PIN into this field?",
           why + """
             \n\nOnly continue if this really is your security key's PIN prompt. \
             Return is not pressed.

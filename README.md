@@ -49,7 +49,7 @@ swift format lint --strict --recursive --parallel Package.swift App Sources Test
 
 - **Rules → Add Rule from Focused Field in 3 s…**, then click into a prompt's PIN field. Click a rule to edit or delete it.
 - **Auto-detect**: matching prompt → Touch ID → PIN typed (+ optional Return) → touch the key. The field must be empty.
-- **Type PIN**: types into the focused field; unknown fields ask first and never get Return.
+- **Type PIN**: types into the focused field; unknown fields ask first and never get Return. Works in terminals too, e.g. at the `ssh` or `ykman` PIN prompt.
 - **Copy PIN**: clipboard for 30 s, marked concealed.
 - After 3 fills within 30 s, the next prompt asks first, to avoid PIN lockout.
 
