@@ -20,8 +20,8 @@ enum Proc {
     return status == errSecSuccess ? req : nil
   }
 
-  /// Nil for ad-hoc signatures: theirs names one exact build, so it would break on every update.
-  static func designatedRequirement(_ pid: pid_t) -> String? {
+  /// Nil for ad-hoc signatures: theirs would break on every update.
+  static func requirement(of pid: pid_t) -> String? {
     guard let code = code(of: pid), SecCodeCheckValidity(code, [], nil) == errSecSuccess else {
       return nil
     }
@@ -54,17 +54,14 @@ enum Proc {
     return info
   }
 
-  static func parentPID(_ pid: pid_t) -> pid_t? {
-    bsdInfo(pid).map { pid_t($0.pbi_ppid) }
-  }
+  static func parentPID(_ pid: pid_t) -> pid_t? { bsdInfo(pid).map { pid_t($0.pbi_ppid) } }
 
   /// The end of the microsecond the process started in.
   static func startTime(_ pid: pid_t) -> timespec? {
     guard let info = bsdInfo(pid) else { return nil }
     let usec = Int(info.pbi_start_tvusec) + 1
     return timespec(
-      tv_sec: Int(info.pbi_start_tvsec) + usec / 1_000_000,
-      tv_nsec: (usec % 1_000_000) * 1000)
+      tv_sec: Int(info.pbi_start_tvsec) + usec / 1_000_000, tv_nsec: (usec % 1_000_000) * 1000)
   }
 
   static func isLater(_ a: timespec, than b: timespec) -> Bool {
@@ -73,7 +70,6 @@ enum Proc {
 
   static func arguments(_ pid: pid_t) -> [String]? { procArgs(pid)?.args }
 
-  /// The `NAME=value` strings the process was started with.
   static func environment(_ pid: pid_t) -> [String]? { procArgs(pid)?.env }
 
   private static func procArgs(_ pid: pid_t) -> (args: [String], env: [String])? {
@@ -107,15 +103,13 @@ enum Proc {
     return (args, env)
   }
 
-  static func executablePath(_ pid: pid_t) -> String? {
+  static func exePath(_ pid: pid_t) -> String? {
     var buf = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
     let n = proc_pidpath(pid, &buf, UInt32(buf.count))
     return n > 0 ? String(decoding: buf[..<Int(n)], as: UTF8.self) : nil
   }
 
-  static func posixError() -> POSIXError {
-    POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-  }
+  static func posixError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
 
   static func open(_ path: String, _ flags: Int32, mode: mode_t = 0) throws -> FileHandle {
     let fd = Darwin.open(path, flags, mode)
@@ -123,7 +117,7 @@ enum Proc {
     return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
   }
 
-  static func openRegularFile(_ path: String) throws -> (handle: FileHandle, info: stat) {
+  static func openFile(_ path: String) throws -> (handle: FileHandle, info: stat) {
     let handle = try open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     var st = stat()
     guard fstat(handle.fileDescriptor, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
@@ -132,9 +126,8 @@ enum Proc {
     return (handle, st)
   }
 
-  /// `path` with every symbolic link resolved, or nil if a link was made or changed after
-  /// `linksNotChangedAfter`: re-pointing a link creates a new one.
-  static func resolve(_ path: String, linksNotChangedAfter limit: timespec) -> String? {
+  /// Resolves symbolic links; nil if one was made or changed after `limit`.
+  static func resolve(_ path: String, before limit: timespec) -> String? {
     var pending = path.split(separator: "/").map(String.init)
     var resolved: [String] = []
     var links = 0
@@ -164,7 +157,7 @@ enum Proc {
     return "/" + resolved.joined(separator: "/")
   }
 
-  static func currentDirectory(_ pid: pid_t) -> String? {
+  static func cwd(_ pid: pid_t) -> String? {
     var info = proc_vnodepathinfo()
     let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
     guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
@@ -175,7 +168,6 @@ enum Proc {
   }
 }
 
-/// Files in Application Support that only this user may read or write.
 enum PrivateFile {
   static let directory = URL.applicationSupportDirectory.appending(
     path: "TouchPIN", directoryHint: .isDirectory)
@@ -184,8 +176,7 @@ enum PrivateFile {
     let directory = file.deletingLastPathComponent()
     let fm = FileManager.default
     try fm.createDirectory(
-      at: directory, withIntermediateDirectories: true,
-      attributes: [.posixPermissions: 0o700])
+      at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
 
     let name = file.deletingPathExtension().lastPathComponent
@@ -202,11 +193,10 @@ enum PrivateFile {
     }
   }
 
-  /// Nil if the file does not exist.
   static func read(_ file: URL) throws -> Data? {
     let opened: (handle: FileHandle, info: stat)
     do {
-      opened = try Proc.openRegularFile(file.path)
+      opened = try Proc.openFile(file.path)
     } catch let e as POSIXError where e.code == .ENOENT {
       return nil
     }
@@ -228,7 +218,6 @@ struct Program: Codable, Hashable {
     return kind + ":" + hash[hash.index(after: colon)...].prefix(12)
   }
 
-  /// The rule this entry approves, if it is a rule's entry.
   var ruleID: UUID? {
     guard kind == "rule", path.hasPrefix("rule:") else { return nil }
     return UUID(uuidString: String(path.dropFirst(5)))
@@ -264,7 +253,7 @@ enum Fingerprint {
   }
 
   static func ofProcess(_ pid: pid_t, kind: String) -> Program? {
-    guard let path = Proc.executablePath(pid) else { return nil }
+    guard let path = Proc.exePath(pid) else { return nil }
     if let code = Proc.code(of: pid) {
       switch SecCodeCheckValidity(code, [], nil) {
       case errSecSuccess: return signed(code, path: path, kind: kind)
@@ -273,7 +262,7 @@ enum Fingerprint {
       }
     }
     guard let started = Proc.startTime(pid),
-      let digest = sha256(ofFile: path, maxSize: 512 * 1024 * 1024, notChangedAfter: started)
+      let digest = sha256(path, max: 512 * 1024 * 1024, before: started)
     else { return nil }
     return Program(kind: kind, path: path, hash: "sha256:" + digest, detail: "unsigned")
   }
@@ -284,22 +273,19 @@ enum Fingerprint {
     guard
       SecCodeCopySigningInformation(
         staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-      let dict = info as? [String: Any],
-      let cdhash = dict[kSecCodeInfoUnique as String] as? Data
+      let dict = info as? [String: Any], let cdhash = dict[kSecCodeInfoUnique as String] as? Data
     else { return nil }
     return Program(kind: kind, path: path, hash: "cdhash:" + hex(cdhash), detail: detail(dict))
   }
 
-  /// Nil if a symbolic link on the way was changed after the program started, since the
-  /// program may have read another file through it.
+  /// Nil if a link changed after the program started: it may have read another file through it.
   static func resolveScript(_ argument: String, pid: pid_t) -> String? {
     var path = argument
     if !path.hasPrefix("/") {
-      guard let cwd = Proc.currentDirectory(pid) else { return nil }
+      guard let cwd = Proc.cwd(pid) else { return nil }
       path = (cwd as NSString).appendingPathComponent(path)
     }
-    guard let started = Proc.startTime(pid),
-      let linked = Proc.resolve(path, linksNotChangedAfter: started),
+    guard let started = Proc.startTime(pid), let linked = Proc.resolve(path, before: started),
       let real = realpath(linked, nil)
     else { return nil }
     defer { free(real) }
@@ -309,7 +295,7 @@ enum Fingerprint {
   /// Nil if the script changed after the program started: it may have run another version.
   static func ofScript(_ argument: String, pid: pid_t) -> Program? {
     guard let resolved = resolveScript(argument, pid: pid), let started = Proc.startTime(pid),
-      let digest = sha256(ofFile: resolved, maxSize: 1024 * 1024, notChangedAfter: started)
+      let digest = sha256(resolved, max: 1024 * 1024, before: started)
     else { return nil }
     return Program(kind: "script", path: resolved, hash: "sha256:" + digest, detail: nil)
   }
@@ -331,11 +317,9 @@ enum Fingerprint {
     return parts.isEmpty ? nil : parts.joined(separator: ", ")
   }
 
-  static func sha256(ofFile path: String, maxSize: Int, notChangedAfter: timespec? = nil)
-    -> String?
-  {
-    guard let opened = try? Proc.openRegularFile(path), opened.info.st_size <= maxSize,
-      !(notChangedAfter.map { Proc.isLater(opened.info.st_ctimespec, than: $0) } ?? false)
+  static func sha256(_ path: String, max: Int, before limit: timespec? = nil) -> String? {
+    guard let opened = try? Proc.openFile(path), opened.info.st_size <= max,
+      !(limit.map { Proc.isLater(opened.info.st_ctimespec, than: $0) } ?? false)
     else { return nil }
     var hasher = SHA256()
     while true {
@@ -347,15 +331,12 @@ enum Fingerprint {
     return hex(Data(hasher.finalize()))
   }
 
-  static func hex(_ data: Data) -> String {
-    data.map { String(format: "%02x", $0) }.joined()
-  }
+  static func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
 }
 
 enum PinVault {
   enum VaultError: LocalizedError {
-    case noSecureEnclave, notSet, corrupt, accessControl, changed, invalidLength, outdated,
-      replaced
+    case noSecureEnclave, notSet, corrupt, accessControl, changed, invalidLength, outdated, replaced
     var errorDescription: String? {
       switch self {
       case .invalidLength: return PinVault.lengthRule
@@ -378,21 +359,17 @@ enum PinVault {
 
   static let version = 4
 
-  /// The PIN is sealed with HPKE (RFC 9180) to the P-256 key, with the ML-KEM-1024 secret as
-  /// pre-shared key, so it stays safe unless both are broken.
+  /// HPKE (RFC 9180) to P-256 with an ML-KEM-1024 pre-shared key: safe unless both are broken.
   struct Blob: Codable, Sendable {
     let version: Int
-    /// Secure Enclave P-256 key agreement key, wrapped.
     let ecKey: Data
-    /// HPKE's encapsulated key.
     let ephemeral: Data
-    /// Secure Enclave ML-KEM-1024 key, wrapped.
     let kemKey: Data
     let kemCiphertext: Data
     let sealed: Data
     let trusted: Data?
 
-    /// Everything the keys come from, authenticated together with the PIN.
+    /// Authenticated together with the PIN.
     var header: Data {
       var d = Data("TouchPIN v\(PinVault.version)".utf8)
       for part in [ecKey, ephemeral, kemKey, kemCiphertext] {
@@ -405,7 +382,6 @@ enum PinVault {
     /// Binds the trusted list to this exact sealed PIN.
     var trustAAD: Data { header + Data(SHA384.hash(data: sealed)) }
 
-    /// Identifies this vault in the rollback guard.
     var id: String { Fingerprint.hex(Data(SHA384.hash(data: header + sealed))) }
 
     func with(sealed: Data? = nil, trusted: Data?) -> Blob {
@@ -416,21 +392,20 @@ enum PinVault {
   }
 
   struct TrustList: Codable {
-    /// Must equal the rollback guard's, so an older copy of the list is not accepted.
+    /// Must equal the rollback guard's, so an older list is refused.
     let generation: UInt64
     let programs: [Program]
   }
 
   struct Session: Sendable {
     let trusted: [Program]
-    let trustedUnreadable: Bool
+    let unreadable: Bool
     let trustKey: SymmetricKey
     let blob: Blob
-    /// The rollback guard's generation when unlocked.
     let generation: UInt64
   }
 
-  /// Variable only so tests can point it elsewhere.
+  /// Variable only for tests.
   nonisolated(unsafe) static var file = PrivateFile.directory.appending(path: "pin.json")
 
   static var isSet: Bool { FileManager.default.fileExists(atPath: file.path) }
@@ -449,11 +424,8 @@ enum PinVault {
     var cfError: Unmanaged<CFError>?
     guard
       let access = SecAccessControlCreateWithFlags(
-        nil,
-        kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-        [.privateKeyUsage, .biometryCurrentSet],
-        &cfError
-      )
+        nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage, .biometryCurrentSet],
+        &cfError)
     else {
       if let e = cfError?.takeRetainedValue() { throw e as Error }
       throw VaultError.accessControl
@@ -502,16 +474,11 @@ enum PinVault {
     try PrivateFile.write(JSONEncoder().encode(blob), to: file)
   }
 
-  private static func read() throws -> Data {
+  static func loadBlob() throws -> Blob {
+    struct Versioned: Decodable { let version: Int }
     let data: Data?
     do { data = try PrivateFile.read(file) } catch { throw VaultError.corrupt }
     guard let data else { throw VaultError.notSet }
-    return data
-  }
-
-  static func loadBlob() throws -> Blob {
-    struct Versioned: Decodable { let version: Int }
-    let data = try read()
     guard let found = try? JSONDecoder().decode(Versioned.self, from: data) else {
       throw VaultError.corrupt
     }
@@ -521,7 +488,7 @@ enum PinVault {
     return blob
   }
 
-  /// The stored vault and its rollback guard, checked before asking for Touch ID.
+  /// Checked before asking for Touch ID.
   static func loadChecked() throws -> (blob: Blob, guard: VaultGuard.Record) {
     let blob = try loadBlob()
     guard let record = try VaultGuard.load(), record.vault == blob.id else {
@@ -540,8 +507,7 @@ enum PinVault {
     context.localizedFallbackTitle = ""
     guard
       try await context.evaluatePolicy(
-        .deviceOwnerAuthenticationWithBiometrics,
-        localizedReason: reason)
+        .deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)
     else { throw VaultError.corrupt }
 
     let ecKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(
@@ -553,13 +519,12 @@ enum PinVault {
     guard !plain.isEmpty else { throw VaultError.corrupt }
     let (trusted, unreadable) = readTrusted(blob, key: trustKey, guard: record)
     let session = Session(
-      trusted: trusted, trustedUnreadable: unreadable, trustKey: trustKey, blob: blob,
+      trusted: trusted, unreadable: unreadable, trustKey: trustKey, blob: blob,
       generation: record.generation)
     return ([UInt8](plain), session)
   }
 
-  /// The trusted programs, without approvals of deleted rules. Unreadable if damaged, or if it
-  /// is not the copy the rollback guard expects.
+  /// Leaves out deleted rules. Unreadable if damaged or not the copy the rollback guard expects.
   static func readTrusted(_ blob: Blob, key: SymmetricKey, guard record: VaultGuard.Record)
     -> (programs: [Program], unreadable: Bool)
   {
@@ -573,8 +538,7 @@ enum PinVault {
     return (list.programs.filter { $0.ruleID.map { !revoked.contains($0) } ?? true }, false)
   }
 
-  /// Adds the programs, replacing earlier entries for the same paths. Approvals of rules that
-  /// were deleted or are not in `knownRules` are dropped.
+  /// Replaces entries for the same paths; drops rules that were deleted or aren't in `knownRules`.
   static func trust(_ programs: [Program], session: Session, knownRules: Set<UUID>) throws {
     let blob = session.blob
     let current = try loadBlob()
@@ -620,8 +584,7 @@ extension PinVault.Session {
   }
 }
 
-/// Remembers, outside pin.json, which vault and which copy of its trusted list are current, and
-/// which rules were deleted since. Restoring an older pin.json is then noticed.
+/// Kept outside pin.json, so restoring an older copy or a deleted rule's approval is noticed.
 enum VaultGuard {
   struct Record: Codable, Equatable, Sendable {
     let vault: String
@@ -629,20 +592,17 @@ enum VaultGuard {
     let revokedRules: [UUID]
   }
 
-  /// Variable only so tests can use memory instead of the keychain.
+  /// Variable only for tests.
   nonisolated(unsafe) static var store: any GuardStore = KeychainGuardStore()
 
-  /// Nil if missing or unreadable.
   static func load() throws -> Record? {
     guard let data = try store.load() else { return nil }
     return try? JSONDecoder().decode(Record.self, from: data)
   }
 
-  static func save(_ record: Record) throws {
-    try store.save(JSONEncoder().encode(record))
-  }
+  static func save(_ record: Record) throws { try store.save(JSONEncoder().encode(record)) }
 
-  /// Makes the rule's approval invalid. Needs no Touch ID.
+  /// Needs no Touch ID.
   static func revoke(_ rule: UUID) throws {
     guard let r = try load(), !r.revokedRules.contains(rule) else { return }
     try save(.init(vault: r.vault, generation: r.generation, revokedRules: r.revokedRules + [rule]))
@@ -657,8 +617,7 @@ protocol GuardStore: Sendable {
   func delete() throws
 }
 
-/// A login keychain item. Its default access list lets only TouchPIN read or change it silently,
-/// and every release is signed with the same certificate.
+/// By default only TouchPIN, recognized by its certificate, can use the item silently.
 struct KeychainGuardStore: GuardStore {
   private var query: [String: Any] {
     [
@@ -702,25 +661,21 @@ struct KeychainGuardStore: GuardStore {
 }
 
 enum AX {
-  static let messagingTimeout: Float = 0.25
+  static let timeout: Float = 0.25
 
   nonisolated(unsafe) private static let systemWide: AXUIElement = {
     let e = AXUIElementCreateSystemWide()
-    AXUIElementSetMessagingTimeout(e, messagingTimeout)
+    AXUIElementSetMessagingTimeout(e, timeout)
     return e
   }()
 
-  static func focusedElement() -> AXUIElement? {
-    element(systemWide, kAXFocusedUIElementAttribute)
-  }
+  static func focused() -> AXUIElement? { element(systemWide, kAXFocusedUIElementAttribute) }
 
   static func attr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
     var value: CFTypeRef?
     return AXUIElementCopyAttributeValue(el, name as CFString, &value) == .success ? value : nil
   }
-  static func string(_ el: AXUIElement, _ name: String) -> String? {
-    attr(el, name) as? String
-  }
+  static func string(_ el: AXUIElement, _ name: String) -> String? { attr(el, name) as? String }
   private static func asElement(_ v: CFTypeRef) -> AXUIElement? {
     CFGetTypeID(v) == AXUIElementGetTypeID() ? (v as! AXUIElement) : nil
   }
@@ -752,9 +707,9 @@ enum AX {
     let (role, parent) = roleAnd(kAXParentAttribute, of: el)
     return (role, parent.flatMap(asElement))
   }
-  static let secureTextFieldRole = "AXSecureTextField"
+  static let secureRole = "AXSecureTextField"
   static func isSecureField(role: String?, subrole: String?) -> Bool {
-    subrole == kAXSecureTextFieldSubrole || role == secureTextFieldRole
+    subrole == kAXSecureTextFieldSubrole || role == secureRole
   }
   static func pid(of el: AXUIElement) -> pid_t? {
     var pid: pid_t = 0
@@ -764,31 +719,23 @@ enum AX {
     pid(of: el).flatMap { NSRunningApplication(processIdentifier: $0) }
   }
   static func labels(_ el: AXUIElement, role: String?) -> [String] {
-    var out: [String] = []
-    for name in [
+    var out = [
       kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXPlaceholderValueAttribute,
-    ] {
-      if let s = string(el, name), !s.isEmpty { out.append(s) }
-    }
-    if role == kAXStaticTextRole, let s = string(el, kAXValueAttribute), !s.isEmpty {
-      out.append(s)
-    }
-    if let titleEl = element(el, kAXTitleUIElementAttribute),
-      let s = string(titleEl, kAXValueAttribute)
+    ].compactMap { string(el, $0) }
+    if role == kAXStaticTextRole, let s = string(el, kAXValueAttribute) { out.append(s) }
+    if let title = element(el, kAXTitleUIElementAttribute), let s = string(title, kAXValueAttribute)
     {
       out.append(s)
     }
-    return out
+    return out.filter { !$0.isEmpty }
   }
 }
 
-@MainActor
-final class AXFocusObserver {
+@MainActor final class AXFocusObserver {
   let pid: pid_t
   private let observer: AXObserver
   private let onChange: () -> Void
   private var settlePending = false
-  private static let settleDelay: TimeInterval = 0.15
 
   init?(pid: pid_t, element: AXUIElement? = nil, onChange: @escaping () -> Void) {
     var created: AXObserver?
@@ -804,17 +751,15 @@ final class AXFocusObserver {
 
     let refcon = Unmanaged.passUnretained(self).toOpaque()
     let app = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(app, AX.messagingTimeout)
+    AXUIElementSetMessagingTimeout(app, AX.timeout)
     let names = [
       kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
       kAXApplicationActivatedNotification,
     ]
-    var added = 0
-    for name in names
-    where AXObserverAddNotification(created, app, name as CFString, refcon) == .success {
-      added += 1
+    let added = names.filter {
+      AXObserverAddNotification(created, app, $0 as CFString, refcon) == .success
     }
-    guard added > 0 else { return nil }
+    guard !added.isEmpty else { return nil }
     if let element {
       AXObserverAddNotification(
         created, element, kAXUIElementDestroyedNotification as CFString, refcon)
@@ -830,7 +775,7 @@ final class AXFocusObserver {
     guard !settlePending else { return }
     onChange()
     settlePending = true
-    DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDelay) { [weak self] in
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
       guard let self else { return }
       self.settlePending = false
       self.onChange()
@@ -838,18 +783,16 @@ final class AXFocusObserver {
   }
 }
 
-@MainActor
-final class FocusWait {
+@MainActor final class FocusWait {
   private let target: AXUIElement
   private var done: ((Bool) -> Void)?
   private var observer: AXFocusObserver?
   private var timer: Timer?
-  private static let timeout: TimeInterval = 2
 
   init(on target: AXUIElement, done: @escaping (Bool) -> Void) {
     self.target = target
     self.done = done
-    let t = Timer(timeInterval: Self.timeout, repeats: false) { [weak self] _ in
+    let t = Timer(timeInterval: 2, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated { self?.finish(false) }
     }
     RunLoop.main.add(t, forMode: .common)
@@ -880,11 +823,9 @@ final class FocusWait {
 }
 
 enum Typer {
-  @discardableResult
-  static func isTrusted(prompt: Bool) -> Bool { trustCheck(prompt) }
+  @discardableResult static func isTrusted(prompt: Bool) -> Bool { trustCheck(prompt) }
 
-  /// What System Settings calls the Accessibility permission in Privacy & Security:
-  /// macOS 27.3 renamed the list.
+  /// macOS 27.3 renamed the Accessibility list in System Settings.
   static func permissionName(
     on version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
   ) -> String {
@@ -892,7 +833,7 @@ enum Typer {
       ? "System & App Protection Override" : "Accessibility"
   }
 
-  /// Replaced by tests, so they never show the system prompt.
+  /// Variable only for tests.
   nonisolated(unsafe) static var trustCheck: (Bool) -> Bool = { prompt in
     AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": prompt] as CFDictionary)
   }
@@ -903,47 +844,39 @@ enum Typer {
     case focusLost
   }
 
-  private static let returnKeyCode: CGKeyCode = 36
-
   static func isFocused(_ el: AXUIElement) -> Bool {
-    guard let focused = AX.focusedElement() else { return false }
+    guard let focused = AX.focused() else { return false }
     return CFEqual(focused, el)
   }
 
-  /// Types the PIN as keystrokes, which are added to what the field already contains.
+  /// Adds to what the field already contains.
   static func type(_ pin: [UInt8], into el: AXUIElement, pressReturn: Bool) -> Outcome {
-    withScalars(pin) { scalars in
-      let source = CGEventSource(stateID: .privateState)
-      for s in scalars {
-        guard isFocused(el) else { return .focusLost }
-        var units = Array(s.utf16)
-        postKey(0, source: source) {
-          $0.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
-        }
-        PinVault.wipe(&units)
-        usleep(8_000)
-      }
-      if pressReturn {
-        usleep(30_000)
-        guard isFocused(el) else { return .focusLost }
-        postKey(returnKeyCode, source: source)
-      }
-      return .filled
+    guard var scalars = decode(pin) else {
+      return .failed("The stored PIN is not valid text. Set the PIN again.")
     }
+    defer { PinVault.wipe(&scalars) }
+    let source = CGEventSource(stateID: .privateState)
+    for s in scalars {
+      guard isFocused(el) else { return .focusLost }
+      var units = Array(s.utf16)
+      postKey(0, source: source) {
+        $0.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+      }
+      PinVault.wipe(&units)
+      usleep(8_000)
+    }
+    if pressReturn {
+      usleep(30_000)
+      guard isFocused(el) else { return .focusLost }
+      postKey(36, source: source)  // Return
+    }
+    return .filled
   }
 
   /// False if the field doesn't report its length.
   static func hasText(_ el: AXUIElement) -> Bool {
     if let length = AX.attr(el, kAXNumberOfCharactersAttribute) as? Int { return length > 0 }
     return AX.string(el, kAXValueAttribute)?.isEmpty == false
-  }
-
-  private static func withScalars(
-    _ pin: [UInt8], _ body: ([Unicode.Scalar]) -> Outcome
-  ) -> Outcome {
-    guard var scalars = decode(pin) else { return .failed(invalidPIN) }
-    defer { PinVault.wipe(&scalars) }
-    return body(scalars)
   }
 
   private static func postKey(
@@ -958,8 +891,6 @@ enum Typer {
       e.post(tap: .cghidEventTap)
     }
   }
-
-  private static let invalidPIN = "The stored PIN is not valid text. Set the PIN again."
 
   private static func decode(_ bytes: [UInt8]) -> [Unicode.Scalar]? {
     var out: [Unicode.Scalar] = []
@@ -982,7 +913,7 @@ struct FieldRule: Codable, Equatable, Sendable {
 
     let kind: Kind
     let path: String
-    /// Missing for scripts and for ad-hoc or unsigned programs: only their fingerprint is checked.
+    /// Nil for scripts and ad-hoc or unsigned programs: only their fingerprint is checked.
     let requirement: String?
   }
 
@@ -993,24 +924,21 @@ struct FieldRule: Codable, Equatable, Sendable {
   var text: String
   var isRegex: Bool
 
-  static let containers: Set<String> = [
-    kAXSheetRole, kAXWindowRole, kAXPopoverRole, "AXDialog",
-  ]
+  static let containers: Set<String> = [kAXSheetRole, kAXWindowRole, kAXPopoverRole, "AXDialog"]
   static let maxNameLength = 100
   static let maxPatternLength = 500
   static let maxTextLength = 1000
 
-  /// Why this rule must not be used, or nil if it is valid.
   var problem: String? {
     if Self.normalize(name).isEmpty { return "The name is empty." }
     if Self.normalize(text).isEmpty { return "The dialog text is empty." }
     if name.count > Self.maxNameLength {
       return "The name is longer than \(Self.maxNameLength) characters."
     }
-    // The approval dialog shows these, so they must not be able to fake its layout.
+    // These must not fake the approval dialog's layout.
     for shown in [name, text] + stack.map(\.path)
     where shown.rangeOfCharacter(from: Self.unprintable) != nil {
-      return "The rule contains line breaks or invisible characters."
+      return "The rule has line breaks or invisible characters."
     }
     if text.count > Self.maxPatternLength {
       return "The dialog text is longer than \(Self.maxPatternLength) characters."
@@ -1022,10 +950,6 @@ struct FieldRule: Codable, Equatable, Sendable {
       if Self.found(regex, in: "") { return "The regular expression matches any text." }
     }
     if !Self.containers.contains(container) { return "The container is unknown." }
-    return stackProblem
-  }
-
-  private var stackProblem: String? {
     let kinds = stack.map(\.kind)
     let valid: [[Entry.Kind]] = [
       [.app], [.app, .script], [.app, .parent], [.app, .script, .parent],
@@ -1075,7 +999,7 @@ struct FieldRule: Codable, Equatable, Sendable {
 
   var textSummary: String { (isRegex ? "matches regex" : "contains") + " “\(text)”" }
 
-  /// The rule as an entry of the approved-program list, so a new or edited rule needs approval.
+  /// The rule as a trusted-list entry, so a new or edited rule needs approval.
   var approval: Program? {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -1087,15 +1011,14 @@ struct FieldRule: Codable, Equatable, Sendable {
 
   private static let unprintable = CharacterSet.controlCharacters.union(.newlines)
 
-  /// Collapses whitespace, so line breaks in a dialog don't matter, drops invisible characters
-  /// and bounds the length.
+  /// Collapses whitespace, drops invisible characters and bounds the length.
   static func normalize(_ text: String) -> String {
     let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     let visible = line.unicodeScalars.filter { !unprintable.contains($0) }
     return String(String(String.UnicodeScalarView(visible)).prefix(maxTextLength))
   }
 
-  /// Homebrew moves a program to a new folder with each version.
+  /// Homebrew's folders contain the version.
   static func comparable(_ path: String) -> String {
     path.replacingOccurrences(
       of: #"/Cellar/([^/]+)/[^/]+/"#, with: "/Cellar/$1/*/", options: .regularExpression)
@@ -1110,7 +1033,7 @@ struct FieldRule: Codable, Equatable, Sendable {
   }
 }
 
-/// The program that owns a field, the script it runs (for interpreters) and its direct parent.
+/// The program that owns a field, the script it runs (for interpreters) and its parent.
 struct ProgramStack {
   struct Running {
     let kind: FieldRule.Entry.Kind
@@ -1125,12 +1048,12 @@ struct ProgramStack {
   init(programs: [Running]) { self.programs = programs }
 
   init(pid: pid_t) {
-    guard let path = Proc.executablePath(pid) else {
+    guard let path = Proc.exePath(pid) else {
       problem = "The program could not be determined."
       return
     }
     programs.append(Running(kind: .app, path: path, probe: .process(pid: pid, kind: "app")))
-    problem = Self.environmentProblem(pid, path: path)
+    problem = Self.envProblem(pid, path: path)
 
     if Self.isInterpreter(path) {
       if let args = Proc.arguments(pid), args.count >= 2, !args[1].hasPrefix("-"),
@@ -1139,28 +1062,23 @@ struct ProgramStack {
         programs.append(
           Running(kind: .script, path: script, probe: .script(argument: args[1], pid: pid)))
       } else {
-        problem =
-          problem ?? "\(path) runs scripts, and the script file could not be identified."
+        problem = problem ?? "\(path) runs scripts, and the script file could not be identified."
       }
     }
 
-    guard let parent = Proc.parentPID(pid) else {
-      problem = problem ?? "The parent process could not be determined."
-      return
-    }
-    guard parent > 1 else { return }
-    guard let parentPath = Proc.executablePath(parent) else {
+    let parent = Proc.parentPID(pid)
+    if let parent, parent <= 1 { return }
+    guard let parent, let parentPath = Proc.exePath(parent) else {
       problem = problem ?? "The parent process could not be determined."
       return
     }
     parentPID = parent
     programs.append(
       Running(kind: .parent, path: parentPath, probe: .process(pid: parent, kind: "parent")))
-    problem = problem ?? Self.environmentProblem(parent, path: parentPath)
+    problem = problem ?? Self.envProblem(parent, path: parentPath)
   }
 
-  /// Environment variables that make a program load other code: a trusted program started with
-  /// them may run anything and still pass every fingerprint and signature check.
+  /// These make a trusted program run other code and still pass every check.
   static let injectingPrefixes = ["DYLD_", "BASH_FUNC_"]
   static let injectingNames: Set<String> = [
     "BASH_ENV", "ENV", "ZDOTDIR",
@@ -1174,22 +1092,17 @@ struct ProgramStack {
     "SSH_SK_PROVIDER",
   ]
 
-  /// The first variable in `env` (`NAME=value` strings) that can inject code.
-  static func injectingVariable(in env: [String]) -> String? {
-    for entry in env {
-      let name = String(entry.prefix { $0 != "=" })
-      if injectingNames.contains(name) || injectingPrefixes.contains(where: name.hasPrefix) {
-        return name
-      }
+  static func injected(in env: [String]) -> String? {
+    env.map { String($0.prefix { $0 != "=" }) }.first { name in
+      injectingNames.contains(name) || injectingPrefixes.contains(where: name.hasPrefix)
     }
-    return nil
   }
 
-  private static func environmentProblem(_ pid: pid_t, path: String) -> String? {
+  private static func envProblem(_ pid: pid_t, path: String) -> String? {
     guard let env = Proc.environment(pid) else {
       return "The environment of \(path) could not be checked."
     }
-    return injectingVariable(in: env).map {
+    return injected(in: env).map {
       "\(path) was started with \($0), which can change the code it runs."
     }
   }
@@ -1208,7 +1121,7 @@ extension FieldRule {
     var errorDescription: String? { if case .refused(let why) = self { why } else { nil } }
   }
 
-  /// A rule for the inspected field, with everything but name and text fixed.
+  /// Only name and text can be edited later.
   static func draft(from info: PromptWatcher.Inspection) throws -> FieldRule {
     func refuse(_ why: String) -> DraftError { .refused(why) }
     guard !info.inWebContent else { throw refuse("The field is part of a web page.") }
@@ -1216,9 +1129,9 @@ extension FieldRule {
     guard let container = info.containerRole else {
       throw refuse("The field is not in a window or dialog.")
     }
-    guard info.dialogScanComplete else { throw refuse("The window is too large to check.") }
-    guard info.textFieldCount == 1 else {
-      throw refuse("The window must have exactly one text field, not \(info.textFieldCount).")
+    guard info.scanDone else { throw refuse("The window is too large to check.") }
+    guard info.fieldCount == 1 else {
+      throw refuse("The window must have exactly one text field, not \(info.fieldCount).")
     }
     if let problem = info.stack.problem { throw refuse(problem) }
     guard let text = suggestedText(info.texts) else {
@@ -1236,9 +1149,7 @@ extension FieldRule {
           .prefix(maxNameLength)),
       stack: info.stack.programs.map { program in
         var requirement: String?
-        if case .process(let pid, _) = program.probe {
-          requirement = Proc.designatedRequirement(pid)
-        }
+        if case .process(let pid, _) = program.probe { requirement = Proc.requirement(of: pid) }
         return Entry(kind: program.kind, path: program.path, requirement: requirement)
       },
       container: container,
@@ -1256,9 +1167,8 @@ extension FieldRule {
   }
 }
 
-@MainActor
-final class RuleStore {
-  /// Variable only so tests can point it elsewhere.
+@MainActor final class RuleStore {
+  /// Variable only for tests.
   static var shared = RuleStore(file: PrivateFile.directory.appending(path: "rules.json"))
 
   private struct Contents: Codable {
@@ -1267,10 +1177,10 @@ final class RuleStore {
   }
 
   private(set) var rules: [FieldRule] = []
-  /// Set when the file exists but can't be used. No rule is active then.
+  /// Set when the file can't be used. No rule is active then.
   private(set) var loadProblem: String?
   private let file: URL
-  /// Called before a rule is deleted, so its approval can't be revived by restoring the file.
+  /// Called before deleting, so restoring the file can't revive the approval.
   private let revoke: (UUID) throws -> Void
 
   init(file: URL, revoke: @escaping (UUID) throws -> Void = VaultGuard.revoke) {
@@ -1303,7 +1213,7 @@ final class RuleStore {
     }
   }
 
-  /// Adds the rule, or replaces the one with the same id. Replaces the file if it was unreadable.
+  /// Adds or replaces by id. Replaces an unreadable file.
   func save(_ rule: FieldRule) throws {
     reload()
     var updated = rules
@@ -1332,8 +1242,7 @@ final class RuleStore {
   }
 }
 
-@MainActor
-final class PromptWatcher {
+@MainActor final class PromptWatcher {
   private static func candidates(_ executablePath: String?) -> [FieldRule] {
     RuleStore.shared.active.filter { $0.matches(executable: executablePath) }
   }
@@ -1347,19 +1256,19 @@ final class PromptWatcher {
     let stack: ProgramStack
     var inWebContent = false
     var containerRole: String?
-    var textFieldCount = 0
-    var dialogScanComplete = true
+    var fieldCount = 0
+    var scanDone = true
     var texts: [String] = []
     var match: FieldRule?
     var programs: [Fingerprint.Observed] = []
 
     var isSecure: Bool { AX.isSecureField(role: role, subrole: subrole) }
 
-    // Each stage is also where `inspect(stopEarly:)` gives up, so both always agree.
+    // `inspect(stopEarly:)` gives up at the same stages.
     var placed: [FieldRule] {
       inWebContent ? [] : candidates.filter { $0.container == containerRole }
     }
-    var scanOK: Bool { textFieldCount == 1 && dialogScanComplete }
+    var scanOK: Bool { fieldCount == 1 && scanDone }
     var recognized: [FieldRule] { placed.filter { matchesText($0) } }
     func matchesText(_ rule: FieldRule) -> Bool { texts.contains(where: rule.matches(text:)) }
 
@@ -1380,8 +1289,7 @@ final class PromptWatcher {
   private var handled: [AXUIElement] = []
   private var rejected: (element: AXUIElement, at: Date)?
   private var lastFill: (source: pid_t, at: Date)?
-  private static let recheckInterval: TimeInterval = 2
-  private static let repromptWindow: TimeInterval = 60
+  private static let recheck: TimeInterval = 2
   private static let ownPID = ProcessInfo.processInfo.processIdentifier
 
   func start() {
@@ -1393,8 +1301,7 @@ final class PromptWatcher {
       let pid = app?.processIdentifier
       MainActor.assumeIsolated { self?.follow(pid) }
     }
-    let t = Timer.scheduledTimer(withTimeInterval: Self.recheckInterval, repeats: true) {
-      [weak self] _ in
+    let t = Timer.scheduledTimer(withTimeInterval: Self.recheck, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.fallbackTick() }
     }
     t.tolerance = 0.5
@@ -1416,7 +1323,7 @@ final class PromptWatcher {
     guard running else { return }
     if let pid, focusObserver?.pid != pid {
       focusObserver =
-        Self.candidates(Proc.executablePath(pid)).isEmpty
+        Self.candidates(Proc.exePath(pid)).isEmpty
         ? nil : AXFocusObserver(pid: pid) { [weak self] in self?.tick() }
     }
     focusObserver?.fire()
@@ -1440,17 +1347,14 @@ final class PromptWatcher {
   func recordFill(from source: pid_t) { lastFill = (source, Date()) }
   func forgetFills() { lastFill = nil }
   func filledRecently(_ source: pid_t) -> Bool {
-    guard let last = lastFill, last.source == source else { return false }
-    return Date().timeIntervalSince(last.at) < Self.repromptWindow
+    lastFill.map { $0.source == source && Date().timeIntervalSince($0.at) < 60 } ?? false
   }
 
   func tick() {
     guard !isPaused, Typer.isTrusted(prompt: false) else { return }
-    guard let el = AX.focusedElement() else { return }
+    guard let el = AX.focused() else { return }
     if handled.contains(where: { CFEqual($0, el) && AX.isAlive($0) }) { return }
-    if let r = rejected, CFEqual(r.element, el),
-      Date().timeIntervalSince(r.at) < Self.recheckInterval
-    {
+    if let r = rejected, CFEqual(r.element, el), Date().timeIntervalSince(r.at) < Self.recheck {
       return
     }
     let kind = AX.roleAndSubrole(el)
@@ -1464,28 +1368,24 @@ final class PromptWatcher {
     onPrompt?(el, info)
   }
 
-  /// The app's name as it describes itself, so only fit to show: no line breaks, bounded length.
+  /// Chosen by the app itself, so only fit to show.
   static func displayName(_ name: String?, pid: pid_t) -> String {
     let name = FieldRule.normalize(name ?? "")
     return name.isEmpty ? "pid \(pid)" : AppDelegate.truncated(name, to: 60)
   }
 
   static func inspect(
-    _ el: AXUIElement, kind: (role: String?, subrole: String?)? = nil,
-    stopEarly: Bool = false
+    _ el: AXUIElement, kind: (role: String?, subrole: String?)? = nil, stopEarly: Bool = false
   ) -> Inspection? {
     guard let pid = AX.pid(of: el), pid != ownPID else { return nil }
     let app = NSRunningApplication(processIdentifier: pid)
-    let exePath = Proc.executablePath(pid)
+    let exePath = Proc.exePath(pid)
     let candidates = candidates(exePath)
     if stopEarly && candidates.isEmpty { return nil }
     let kind = kind ?? AX.roleAndSubrole(el)
     var info = Inspection(
-      pid: pid,
-      role: kind.role,
-      subrole: kind.subrole,
-      appName: displayName(app?.localizedName, pid: pid),
-      candidates: candidates,
+      pid: pid, role: kind.role, subrole: kind.subrole,
+      appName: displayName(app?.localizedName, pid: pid), candidates: candidates,
       stack: ProgramStack(pid: pid))
 
     var container: AXUIElement?
@@ -1513,23 +1413,23 @@ final class PromptWatcher {
       var queue: [AXUIElement] = []
       func enqueue(_ children: [AXUIElement]) {
         let room = maxNodes - queue.count
-        if children.count > room { info.dialogScanComplete = false }
+        if children.count > room { info.scanDone = false }
         queue += children.prefix(room)
       }
       enqueue(AX.children(container))
       var head = 0
       while head < queue.count {
-        if stopEarly && !info.dialogScanComplete { return nil }
+        if stopEarly && !info.scanDone { return nil }
         let node = queue[head]
         head += 1
         let role = AX.string(node, kAXRoleAttribute)
         if role == "AXWebArea" { continue }
-        if role == kAXTextFieldRole || role == AX.secureTextFieldRole || role == kAXTextAreaRole {
-          info.textFieldCount += 1
-          if stopEarly && info.textFieldCount > 1 { return nil }
+        if role == kAXTextFieldRole || role == AX.secureRole || role == kAXTextAreaRole {
+          info.fieldCount += 1
+          if stopEarly && info.fieldCount > 1 { return nil }
         }
         texts += AX.labels(node, role: role)
-        if info.dialogScanComplete { enqueue(AX.children(node)) }
+        if info.scanDone { enqueue(AX.children(node)) }
       }
     }
     if stopEarly && !info.scanOK { return nil }
@@ -1547,20 +1447,17 @@ final class PromptWatcher {
   }
 }
 
-/// The fields of a rule, shown as the accessory view of an alert.
-@MainActor
-final class RuleForm {
+@MainActor final class RuleForm {
   let view: NSView
   let nameField = NSTextField()
   private let textField = NSComboBox()
-  private let regexBox = NSButton(
-    checkboxWithTitle: "Regular expression", target: nil, action: nil)
+  private let regexBox = NSButton(checkboxWithTitle: "Regular expression", target: nil, action: nil)
   private let rule: FieldRule
   private let seenTexts: [String]
 
   private static let fieldWidth: CGFloat = 340
 
-  /// `seenTexts` are the texts of the dialog the rule is made from; empty when editing.
+  /// `seenTexts` come from the rule's dialog; empty when editing.
   init(_ rule: FieldRule, seenTexts: [String]) {
     self.rule = rule
     self.seenTexts = seenTexts
@@ -1606,11 +1503,9 @@ final class RuleForm {
 
   var problem: String? {
     let new = edited
-    if let problem = new.problem { return problem }
-    if !seenTexts.isEmpty, !seenTexts.contains(where: new.matches(text:)) {
-      return "The dialog text doesn’t match the dialog this rule is made from."
-    }
-    return nil
+    return new.problem
+      ?? (seenTexts.isEmpty || seenTexts.contains(where: new.matches(text:))
+        ? nil : "The text doesn’t match the dialog.")
   }
 
   static func describe(_ stack: [FieldRule.Entry]) -> String {
@@ -1624,11 +1519,10 @@ final class RuleForm {
   }
 }
 
-@MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   var statusItem: NSStatusItem!
   let watcher = PromptWatcher()
-  /// Replaced by tests, which can't click alerts or use Touch ID.
+  /// Variable only for tests, like `unlockPIN` and `focused`.
   var runModal: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
   var unlockPIN: (String) async throws -> (pin: [UInt8], session: PinVault.Session) =
     PinVault.unlock(reason:)
@@ -1639,8 +1533,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
   var focusWait: FocusWait?
-  /// The field Add Rule and Type PIN act on; tests replace it so the runner's desktop doesn't matter.
-  var focusedElement: () -> AXUIElement? = AX.focusedElement
+  var focused: () -> AXUIElement? = AX.focused
 
   var pressReturn: Bool {
     get { UserDefaults.standard.bool(forKey: "pressReturn") }
@@ -1664,12 +1557,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     if autoDetect { watcher.start() }
 
     Typer.isTrusted(prompt: true)
-    if !PinVault.isSet {
-      DispatchQueue.main.async { self.setPIN() }
-    }
+    if !PinVault.isSet { DispatchQueue.main.async { self.setPIN() } }
   }
 
-  /// Never visible in a menu-bar app, but it makes ⌘C, ⌘V and so on work in dialogs.
+  /// Never visible, but makes ⌘C, ⌘V and so on work in dialogs.
   static func editMenu() -> NSMenu {
     let edit = NSMenu(title: "Edit")
     edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
@@ -1697,9 +1588,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   enum Status { case busy, noPIN, autoOff, ready }
 
-  var status: Status {
-    busy ? .busy : !PinVault.isSet ? .noPIN : !autoDetect ? .autoOff : .ready
-  }
+  var status: Status { busy ? .busy : !PinVault.isSet ? .noPIN : !autoDetect ? .autoOff : .ready }
 
   var statusText: String {
     switch status {
@@ -1723,55 +1612,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   func menuNeedsUpdate(_ menu: NSMenu) {
     updateStatusIcon()
     RuleStore.shared.reload()
-    menu.removeAllItems()
     let set = PinVault.isSet
     let usable = set && !busy
-
-    menu.addItem(statusRow())
-    menu.addItem(.separator())
-    menu.addItem(
-      item(
-        "Type PIN", #selector(typePIN), symbol: "touchid",
-        subtitle: "Into the focused field", enabled: usable))
-    menu.addItem(
-      item(
-        "Copy PIN", #selector(copyPIN), symbol: "doc.on.doc",
-        subtitle: "Clipboard, cleared after 30 s", enabled: usable))
-    menu.addItem(
-      item(
-        "Auto-detect", #selector(toggleAutoDetect), symbol: "eye",
-        subtitle: Self.ruleCount(RuleStore.shared.active.count), on: autoDetect))
+    let count = RuleStore.shared.active.count
     let rules = item("Rules", nil, symbol: "list.bullet")
     rules.submenu = rulesMenu()
-    menu.addItem(rules)
-    menu.addItem(.separator())
-    menu.addItem(
-      item(
-        set ? "Change PIN…" : "Set PIN…", #selector(setPIN), symbol: "key",
-        subtitle: "Encrypted with the Secure Enclave", enabled: !busy))
-    menu.addItem(item("Remove PIN…", #selector(removePIN), symbol: "trash", enabled: usable))
-    menu.addItem(
-      item("Press Return after PIN", #selector(toggleReturn), symbol: "return", on: pressReturn))
-    menu.addItem(
-      item(
-        "Launch at Login", #selector(toggleLogin), symbol: "power",
-        on: SMAppService.mainApp.status == .enabled))
-    menu.addItem(.separator())
     let quit = item(
       "Quit", #selector(NSApplication.terminate(_:)), symbol: "xmark.circle", key: "q")
     quit.target = NSApp
-    menu.addItem(quit)
+    menu.items = [
+      statusRow(),
+      .separator(),
+      item(
+        "Type PIN", #selector(typePIN), symbol: "touchid",
+        subtitle: "Into the focused field", enabled: usable),
+      item(
+        "Copy PIN", #selector(copyPIN), symbol: "doc.on.doc",
+        subtitle: "Cleared after 30 s", enabled: usable),
+      item(
+        "Auto-detect", #selector(toggleAutoDetect), symbol: "eye",
+        subtitle: count == 0 ? "No rules yet" : count == 1 ? "1 rule" : "\(count) rules",
+        on: autoDetect),
+      rules,
+      .separator(),
+      item(
+        set ? "Change PIN…" : "Set PIN…", #selector(setPIN), symbol: "key",
+        subtitle: "Encrypted with the Secure Enclave", enabled: !busy),
+      item("Remove PIN…", #selector(removePIN), symbol: "trash", enabled: usable),
+      item("Press Return after PIN", #selector(toggleReturn), symbol: "return", on: pressReturn),
+      item(
+        "Launch at Login", #selector(toggleLogin), symbol: "power",
+        on: SMAppService.mainApp.status == .enabled),
+      .separator(),
+      quit,
+    ]
   }
 
-  static func ruleCount(_ count: Int) -> String {
-    switch count {
-    case 0: "No rules yet"
-    case 1: "1 rule"
-    default: "\(count) rules"
-    }
-  }
-
-  /// `text` cut to at most `limit` characters, ending in "…" when cut.
   static func truncated(_ text: String, to limit: Int) -> String {
     text.count <= limit ? text : text.prefix(limit - 1).trimmingCharacters(in: .whitespaces) + "…"
   }
@@ -1803,7 +1679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(
       item(
         "Add Rule from Focused Field in 3 s…", #selector(addRule), symbol: "plus",
-        subtitle: "Click into the PIN field after choosing this", enabled: !busy))
+        subtitle: "Then click into the PIN field", enabled: !busy))
     return menu
   }
 
@@ -1812,7 +1688,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       return item(
         "Grant \(Typer.permissionName()) Permission…", #selector(openAccessibility),
         symbol: "exclamationmark.triangle.fill",
-        subtitle: "Privacy & Security; needed to fill the PIN")
+        subtitle: "Needed to fill the PIN")
     }
     let color: NSColor =
       switch status {
@@ -1842,10 +1718,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   @objc func addRule() {
     DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
       guard !self.busy else { return }
-      guard let el = self.focusedElement(), let info = PromptWatcher.inspect(el) else {
+      guard let el = self.focused(), let info = PromptWatcher.inspect(el) else {
         self.showAlert(
           "No field to make a rule from",
-          "Click into the PIN field within 3 seconds. TouchPIN also needs \(Typer.permissionName()) permission (Privacy & Security)."
+          "Click into the PIN field within 3 seconds. TouchPIN needs \(Typer.permissionName()) permission."
         )
         return
       }
@@ -1871,13 +1747,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     showRule(rule)
   }
 
-  /// Returns whether the rule was saved. A new rule comes with the texts of its dialog.
-  @discardableResult
-  func showRule(_ rule: FieldRule, seenTexts: [String]? = nil) -> Bool {
+  /// Returns whether the rule was saved. Only a new rule has `seenTexts`.
+  @discardableResult func showRule(_ rule: FieldRule, seenTexts: [String]? = nil) -> Bool {
     let isNew = seenTexts != nil
     let intro =
-      "The PIN is filled when these programs show a dialog with this text. "
-      + "You approve the rule when it is first used."
+      "Fills the PIN when these programs show this text. You approve the rule on first use."
     let form = RuleForm(rule, seenTexts: seenTexts ?? [])
     let alert = makeAlert(
       isNew ? "Add rule" : "Edit rule", intro,
@@ -1901,8 +1775,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
           showAlert("Could not delete the rule", error: error)
         }
         return false
-      default:
-        return false
+      default: return false
       }
     }
   }
@@ -1914,7 +1787,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       guard
         confirm(
           "Replace the rules file?",
-          "rules.json can’t be used. \(problem) Saving replaces it, and its rules are lost.",
+          "rules.json can’t be used. \(problem) Its rules will be lost.",
           action: "Replace")
       else { return false }
     }
@@ -1928,9 +1801,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   @objc func typePIN() {
-    guard let el = focusedElement(), let info = PromptWatcher.inspect(el) else {
+    guard let el = focused(), let info = PromptWatcher.inspect(el) else {
       showAlert(
-        "No field to fill", "Click into the PIN field first, then choose Type PIN from the menu.")
+        "No field to fill", "Click into the PIN field, then choose Type PIN.")
       return
     }
 
@@ -1938,11 +1811,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       guard okToFill(info) else { return }
       watcher.markHandled(el)
     } else {
-      var why = "The focused field in \(info.appName) is not a recognized security-key PIN prompt."
+      var why = "This field in \(info.appName) is not a recognized PIN prompt."
       if info.inWebContent {
         why += " It is part of a web page."
       } else if !info.isSecure {
-        why += " It is not a password field, so the PIN would be visible there."
+        why += " It is not a password field, so the PIN would be visible."
       } else if let problem = info.stack.problem {
         why += " " + problem
       }
@@ -1951,16 +1824,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         confirm(
           "Type your PIN into this field?",
           why + """
-            \n\nThe PIN will be typed as keystrokes (Return is not pressed). \
-            Only continue if this really is your security key's PIN prompt.
+            \n\nOnly continue if this really is your security key's PIN prompt. \
+            Return is not pressed.
             """,
           action: "Type PIN")
       else { return }
     }
     unlockAndType(info, target: el, reactivate: true)
   }
-
-  private static let clipboardSeconds: TimeInterval = 30
 
   @objc func copyPIN() {
     guard canUnlock() else { return }
@@ -1978,18 +1849,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
       pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
       let count = pb.changeCount
-      self.clipboardPINChangeCount = count
-      DispatchQueue.main.asyncAfter(wallDeadline: .now() + Self.clipboardSeconds) {
+      self.clipCount = count
+      DispatchQueue.main.asyncAfter(wallDeadline: .now() + 30) {
         if pb.changeCount == count { pb.clearContents() }
       }
     }
   }
 
-  var clipboardPINChangeCount: Int?
+  var clipCount: Int?
 
   func applicationWillTerminate(_ notification: Notification) {
     let pb = NSPasteboard.general
-    if let count = clipboardPINChangeCount, pb.changeCount == count { pb.clearContents() }
+    if let count = clipCount, pb.changeCount == count { pb.clearContents() }
   }
 
   func canUnlock() -> Bool {
@@ -2018,25 +1889,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   func okToFill(_ info: PromptWatcher.Inspection) -> Bool {
-    !watcher.filledRecently(info.source) || confirmFillAgain(info.appName)
+    !watcher.filledRecently(info.source)
+      || confirm(
+        "Fill the PIN again?",
+        """
+        \(info.appName) is asking again right after a fill. \
+        After 8 wrong PINs the security key must be reset.
+
+        If the PIN was rejected, cancel and choose Change PIN…
+        """,
+        action: "Fill Again")
   }
 
-  func confirmFillAgain(_ appName: String) -> Bool {
-    confirm(
-      "Fill the PIN again?",
-      """
-      \(appName) is asking for the PIN again right after TouchPIN filled it. \
-      If the stored PIN is wrong, each try uses up one of your security key's PIN attempts \
-      (after 8 wrong tries the key must be reset).
-
-      If the PIN was rejected, cancel and update it with Change PIN…
-      """,
-      action: "Fill Again")
-  }
-
-  func unlockAndType(
-    _ info: PromptWatcher.Inspection, target: AXUIElement, reactivate: Bool
-  ) {
+  func unlockAndType(_ info: PromptWatcher.Inspection, target: AXUIElement, reactivate: Bool) {
     let prompt = info.isPinPrompt ? info : nil
     guard canUnlock() else { return }
     guard Typer.isTrusted(prompt: true) else { return }
@@ -2062,28 +1927,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       self.focusWait = FocusWait(on: target) { [weak self] ok in
         guard let self else { return }
         self.focusWait = nil
-        let outcome: Typer.Outcome
-        if !ok {
-          outcome = .focusLost
-        } else if let prompt {
-          if !Fingerprint.unchanged(prompt.programs) {
-            outcome = .failed("A program behind the prompt changed after it was checked.")
-          } else if Typer.hasText(target) {
-            // Typing would add to it, and a wrong PIN uses up an attempt.
-            outcome = .failed("The field already contains text. Clear it, then choose Type PIN.")
+        let outcome: Typer.Outcome =
+          if !ok {
+            .focusLost
+          } else if let prompt, !Fingerprint.unchanged(prompt.programs) {
+            .failed("A program changed after it was checked.")
+          } else if prompt != nil, Typer.hasText(target) {
+            // Typing adds to it, and a wrong PIN uses up an attempt.
+            .failed("The field already contains text. Clear it, then choose Type PIN.")
           } else {
-            outcome = Typer.type(pin, into: target, pressReturn: ret)
+            Typer.type(pin, into: target, pressReturn: prompt != nil && ret)
           }
-        } else {
-          outcome = Typer.type(pin, into: target, pressReturn: false)
-        }
         PinVault.wipe(&pin)
         self.busy = false
         switch outcome {
         case .filled: if let prompt { self.watcher.recordFill(from: prompt.source) }
         case .focusLost: NSSound.beep()
         case .failed(let why):
-          self.showAlert("Could not fill the PIN", why + "\n\n" + Self.nothingFilled)
+          self.showAlert("Could not fill the PIN", why + "\n\nNothing was filled.")
         }
       }
     }
@@ -2091,9 +1952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   enum Approval { case trusted, approved, declined }
 
-  func approve(
-    _ info: PromptWatcher.Inspection, session: PinVault.Session
-  ) -> Approval {
+  func approve(_ info: PromptWatcher.Inspection, session: PinVault.Session) -> Approval {
     guard let rule = info.rule, let ruleEntry = rule.approval else { return .declined }
     let pending = session.untrusted([ruleEntry] + info.programs.map(\.program))
     guard !pending.isEmpty else { return .trusted }
@@ -2107,25 +1966,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
           dialog text \(rule.textSummary)
           """
       }
-      var lines = [p.path]
-      if let old {
-        lines.append("CHANGED since you approved it")
-        lines.append("was: \(old.summary)")
-        lines.append("now: \(p.summary)")
-      } else {
-        lines.append("not seen before: \(p.summary)")
-      }
-      return lines.joined(separator: "\n")
+      guard let old else { return "\(p.path)\nnot seen before: \(p.summary)" }
+      return """
+        \(p.path)
+        CHANGED since you approved it
+        was: \(old.summary)
+        now: \(p.summary)
+        """
     }.joined(separator: "\n\n")
-    if session.trustedUnreadable {
+    if session.unreadable {
       text = """
-        The stored list of trusted programs could not be read (damaged or tampered with), \
-        so every program is treated as new.
+        The list of trusted programs could not be read (damaged or tampered with), \
+        so everything counts as new.
 
         """ + text
     }
     text += """
-      \n\nA rule is new or changed only after you add or edit it. \
+      \n\nRules change only when you add or edit them. \
       If you didn't expect this, cancel: nothing will be filled.
       """
     let title =
@@ -2135,16 +1992,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       case (false, 1): "Trust this program with your PIN?"
       case (false, _): "Trust these programs with your PIN?"
       }
-    guard
-      confirm(title, text, action: "Trust and Fill")
-    else { return .declined }
+    guard confirm(title, text, action: "Trust and Fill") else { return .declined }
 
     do {
       try PinVault.trust(
         pending.map(\.program), session: session,
         knownRules: Set(RuleStore.shared.rules.map(\.id)).union([rule.id]))
     } catch {
-      showAlert("Could not save the trusted programs", error: error, hint: Self.nothingFilled)
+      showAlert("Could not save the trusted programs", error: error, hint: "Nothing was filled.")
       return .declined
     }
     return .approved
@@ -2153,24 +2008,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   func report(_ error: Error) {
     if let la = error as? LAError {
       switch la.code {
-      case .userCancel, .systemCancel, .appCancel, .userFallback:
-        return
+      case .userCancel, .systemCancel, .appCancel, .userFallback: return
       case .biometryLockout:
         showAlert(
           "Touch ID is locked",
-          "Too many failed attempts. Unlock your Mac with your password, then try again.")
+          "Unlock your Mac with your password, then try again.")
         return
       case .biometryNotEnrolled, .biometryNotAvailable:
         showAlert("Touch ID is not available", la.localizedDescription)
         return
-      default:
-        break
+      default: break
       }
     }
     showAlert(
       "Could not unlock the PIN", error: error,
       hint: error is PinVault.VaultError
-        ? nil : "If you changed your fingerprints, set the PIN again.")
+        ? nil : "Changed your fingerprints? Set the PIN again.")
   }
 
   @objc func setPIN() {
@@ -2184,7 +2037,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     box.addSubview(second)
 
     let intro =
-      "It is encrypted with a Secure Enclave key that only works after Touch ID. It never leaves this Mac."
+      "Encrypted by the Secure Enclave, unlocked by Touch ID. Never leaves this Mac."
     let alert = makeAlert(
       PinVault.isSet ? "Change stored PIN" : "Store your YubiKey PIN", intro,
       buttons: ["Save", "Cancel"])
@@ -2196,9 +2049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       guard runModal(alert) == .alertFirstButtonReturn else { return }
       pin = first.stringValue
       let problem =
-        pin != second.stringValue
-        ? "The PINs don’t match."
-        : PinVault.lengthProblem(pin)
+        pin != second.stringValue ? "The PINs don’t match." : PinVault.lengthProblem(pin)
       guard let problem else { break }
       alert.informativeText = problem + "\n\n" + intro
     }
@@ -2212,12 +2063,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   @objc func removePIN() {
-    guard !busy else { return }
-    guard
+    guard !busy,
       confirm(
         "Remove the stored PIN?",
-        "Auto-detect, Type PIN and Copy PIN stop working until you set it again.",
-        action: "Remove")
+        "TouchPIN can’t fill until you set it again.", action: "Remove")
     else { return }
     do {
       try PinVault.remove()
@@ -2252,11 +2101,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   @objc func openAccessibility() {
     Typer.isTrusted(prompt: true)
-    if let url = URL(
-      string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-    {
-      NSWorkspace.shared.open(url)
-    }
+    let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    NSWorkspace.shared.open(URL(string: url)!)
   }
 
   func makeAlert(_ title: String, _ text: String, buttons: [String] = []) -> NSAlert {
@@ -2272,8 +2118,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     runModal(makeAlert(title, text, buttons: ["Cancel", action])) == .alertSecondButtonReturn
   }
 
-  private static let nothingFilled = "Nothing was filled."
-
   func showAlert(_ title: String, error: Error, hint: String? = nil) {
     let suggestion = (error as? LocalizedError)?.recoverySuggestion
     showAlert(
@@ -2281,12 +2125,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       [error.localizedDescription, suggestion, hint].compactMap { $0 }.joined(separator: "\n\n"))
   }
 
-  func showAlert(_ title: String, _ text: String) {
-    _ = runModal(makeAlert(title, text))
-  }
+  func showAlert(_ title: String, _ text: String) { _ = runModal(makeAlert(title, text)) }
 }
 
-/// Entry point called from the app target's `main.swift`.
+/// Called from `App/main.swift`.
 public enum TouchPINApp {
   @MainActor public static func run() {
     let app = NSApplication.shared

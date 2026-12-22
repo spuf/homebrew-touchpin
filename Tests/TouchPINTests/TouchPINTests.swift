@@ -33,7 +33,6 @@ private func rule(
     id: UUID(), name: name, stack: stack, container: container, text: text, isRegex: isRegex)
 }
 
-/// Stands in for the keychain item.
 private final class MemoryGuardStore: GuardStore, @unchecked Sendable {
   private let lock = NSLock()
   private var data: Data?
@@ -50,14 +49,14 @@ private func live(_ entries: [(Entry.Kind, String)]) -> ProgramStack {
 }
 
 /// A fresh directory, resolved so it compares equal to paths the kernel reports.
-private func temporaryDirectory() throws -> URL {
+private func tempDir() throws -> URL {
   let url = FileManager.default.temporaryDirectory.appending(path: "touchpin-\(UUID().uuidString)")
   try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-  return URL(filePath: url.path.resolvingSymlinksInPath, directoryHint: .isDirectory)
+  return URL(filePath: url.path.realPath, directoryHint: .isDirectory)
 }
 
 extension String {
-  fileprivate var resolvingSymlinksInPath: String {
+  fileprivate var realPath: String {
     guard let real = realpath(self, nil) else { return self }
     defer { free(real) }
     return String(cString: real)
@@ -69,9 +68,9 @@ private final class Child {
   let process = Process()
   var pid: pid_t { process.processIdentifier }
 
-  /// A clean environment by default, so the test runner's own `DYLD_*` variables don't leak in.
+  /// Clean environment, so the test runner's `DYLD_*` variables don't leak in.
   init(
-    _ path: String, _ args: [String] = [], cwd: URL? = nil,
+    _ path: String = "/bin/sleep", _ args: [String] = ["30"], cwd: URL? = nil,
     env: [String: String] = ["PATH": "/usr/bin:/bin"]
   ) throws {
     process.executableURL = URL(filePath: path)
@@ -83,9 +82,7 @@ private final class Child {
     try process.run()
     // Until exec finishes, the child still looks like this process.
     let deadline = Date() + 5
-    while Date() < deadline, Proc.arguments(pid)?.count != args.count + 1 {
-      usleep(5_000)
-    }
+    while Date() < deadline, Proc.arguments(pid)?.count != args.count + 1 { usleep(5_000) }
   }
 
   deinit {
@@ -94,11 +91,10 @@ private final class Child {
   }
 }
 
-/// What `ProgramStack` reports for a child of this test process, which `swift test` may have
-/// started with `DYLD_*` variables.
-private func problemOfTestParent() -> String? {
-  let path = Proc.executablePath(getpid()) ?? ""
-  return ProgramStack.injectingVariable(in: Proc.environment(getpid()) ?? []).map {
+/// `swift test` may start this process with `DYLD_*` variables.
+private func parentProblem() -> String? {
+  let path = Proc.exePath(getpid()) ?? ""
+  return ProgramStack.injected(in: Proc.environment(getpid()) ?? []).map {
     "\(path) was started with \($0), which can change the code it runs."
   }
 }
@@ -112,7 +108,7 @@ private func deadPID() throws -> pid_t {
   return p.processIdentifier
 }
 
-/// Like `Child`, with a clean environment, so the test runner's `DYLD_*` variables don't leak in.
+/// Clean environment, as in `Child`.
 private func run(_ path: String, _ args: [String]) throws -> String {
   let p = Process()
   let out = Pipe()
@@ -139,8 +135,7 @@ private func sha256Hex(_ data: Data) -> String {
   SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
-@MainActor
-private func until(_ condition: () -> Bool, timeout: TimeInterval = 5) async {
+@MainActor private func until(_ condition: () -> Bool, timeout: TimeInterval = 5) async {
   let deadline = Date() + timeout
   while !condition(), Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
 }
@@ -181,8 +176,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(FieldRule.normalize(String(repeating: "x", count: 2000)).count == 1000)
   }
 
-  @Test(arguments: ["(", ".*", "PIN|", "^"])
-  func rejectsBadRegex(_ pattern: String) {
+  @Test(arguments: ["(", ".*", "PIN|", "^"]) func rejectsBadRegex(_ pattern: String) {
     #expect(rule(text: pattern, isRegex: true).problem != nil)
   }
 
@@ -190,8 +184,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(rule(stack: []).problem != nil)
     #expect(rule(stack: [ssh]).problem != nil)
     #expect(rule(stack: [safari, ssh, ssh]).problem != nil)
-    #expect(
-      rule(stack: [Entry(kind: .app, path: "Safari", requirement: nil)]).problem != nil)
+    #expect(rule(stack: [Entry(kind: .app, path: "Safari", requirement: nil)]).problem != nil)
     #expect(
       rule(stack: [Entry(kind: .app, path: "/a", requirement: "not a requirement")]).problem != nil)
     let signedScript = Entry(kind: .script, path: "/a.sh", requirement: "anchor apple")
@@ -252,7 +245,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(!r.signaturesOK(live([(.app, safari.path)])))
     #expect(rule(stack: [osascript]).signaturesOK(live([(.app, osascript.path)])))
 
-    let sleep = try Child("/bin/sleep", ["30"])
+    let sleep = try Child()
     let apple = Entry(kind: .app, path: "/bin/sleep", requirement: "anchor apple")
     let running = ProgramStack(programs: [
       .init(kind: .app, path: "/bin/sleep", probe: .process(pid: sleep.pid, kind: "app"))
@@ -296,14 +289,14 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
 @Suite struct Draft {
   private func inspection(
-    stack: ProgramStack, appName: String = "Sleep", role: String? = AX.secureTextFieldRole,
+    stack: ProgramStack, appName: String = "Sleep", role: String? = AX.secureRole,
     inWebContent: Bool = false, container: String? = kAXSheetRole, complete: Bool = true,
     fields: Int = 1, texts: [String] = ["Enter your PIN"]
   ) -> PromptWatcher.Inspection {
     PromptWatcher.Inspection(
       pid: 1, role: role, subrole: nil, appName: appName, candidates: [], stack: stack,
-      inWebContent: inWebContent, containerRole: container, textFieldCount: fields,
-      dialogScanComplete: complete, texts: texts)
+      inWebContent: inWebContent, containerRole: container, fieldCount: fields, scanDone: complete,
+      texts: texts)
   }
 
   @Test func refusesUnsuitableFields() throws {
@@ -325,20 +318,18 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
       ),
     ]
     for (info, why) in cases {
-      #expect {
-        try FieldRule.draft(from: info)
-      } throws: { error in
+      #expect { try FieldRule.draft(from: info) } throws: { error in
         error.localizedDescription.contains(why)
       }
     }
   }
 
   @Test func draftsARuleForTheProgramsAndText() throws {
-    let dir = try temporaryDirectory()
+    let dir = try tempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let script = dir.appending(path: "askpass.sh")
     try Data("echo".utf8).write(to: script)
-    let sleep = try Child("/bin/sleep", ["30"])
+    let sleep = try Child()
 
     let app = try FieldRule.draft(
       from: inspection(
@@ -368,15 +359,18 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
 // MARK: - Programs and fingerprints
 
-@Suite struct Processes {
+@Suite final class Processes {
+  private let dir: URL
+
+  init() throws { dir = try tempDir() }
+  deinit { try? FileManager.default.removeItem(at: dir) }
+
   @Test func childProcessInformation() throws {
-    let dir = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let child = try Child("/bin/sleep", ["30"], cwd: dir)
-    #expect(Proc.executablePath(child.pid) == "/bin/sleep")
+    let child = try Child(cwd: dir)
+    #expect(Proc.exePath(child.pid) == "/bin/sleep")
     #expect(Proc.arguments(child.pid) == ["/bin/sleep", "30"])
     #expect(Proc.parentPID(child.pid) == getpid())
-    #expect(Proc.currentDirectory(child.pid) == dir.path.resolvingSymlinksInPath)
+    #expect(Proc.cwd(child.pid) == dir.path.realPath)
     #expect(Proc.code(of: child.pid) != nil)
     let started = try #require(Proc.startTime(child.pid))
     #expect(Proc.isLater(started, than: timespec(tv_sec: time(nil) - 60, tv_nsec: 0)))
@@ -384,8 +378,6 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 
   @Test func environment() throws {
-    let dir = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: dir) }
     // macOS hides the environment of Apple's own programs, so use an ad-hoc signed copy.
     let path = try adHocSleep(in: dir)
     let child = try Child(path, ["30"], env: ["FOO": "bar=baz"])
@@ -395,21 +387,19 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 
   @Test func injectingVariables() {
-    #expect(ProgramStack.injectingVariable(in: ["PATH=/bin", "HOME=/x", "LANG=C"]) == nil)
-    #expect(ProgramStack.injectingVariable(in: ["PATH=/bin", "PYTHONPATH=/x"]) == "PYTHONPATH")
-    #expect(ProgramStack.injectingVariable(in: ["DYLD_INSERT_LIBRARIES=/x.dylib"]) != nil)
-    #expect(ProgramStack.injectingVariable(in: ["BASH_FUNC_ls%%=() { :; }"]) == "BASH_FUNC_ls%%")
-    #expect(ProgramStack.injectingVariable(in: ["NODE_OPTIONS"]) == "NODE_OPTIONS")
-    #expect(ProgramStack.injectingVariable(in: ["MY_PYTHONPATH=/x"]) == nil)
+    #expect(ProgramStack.injected(in: ["PATH=/bin", "HOME=/x", "LANG=C"]) == nil)
+    #expect(ProgramStack.injected(in: ["PATH=/bin", "PYTHONPATH=/x"]) == "PYTHONPATH")
+    #expect(ProgramStack.injected(in: ["DYLD_INSERT_LIBRARIES=/x.dylib"]) != nil)
+    #expect(ProgramStack.injected(in: ["BASH_FUNC_ls%%=() { :; }"]) == "BASH_FUNC_ls%%")
+    #expect(ProgramStack.injected(in: ["NODE_OPTIONS"]) == "NODE_OPTIONS")
+    #expect(ProgramStack.injected(in: ["MY_PYTHONPATH=/x"]) == nil)
   }
 
   @Test func stackOfAnInjectedProgram() throws {
-    let dir = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: dir) }
     let path = try adHocSleep(in: dir)
     let cleanChild = try Child(path, ["30"])
     let clean = ProgramStack(pid: cleanChild.pid)
-    #expect(clean.problem == problemOfTestParent())
+    #expect(clean.problem == parentProblem())
     let child = try Child(path, ["30"], env: ["PATH": "/bin", "SSH_SK_PROVIDER": "/x.dylib"])
     let stack = ProgramStack(pid: child.pid)
     #expect(stack.problem?.contains("SSH_SK_PROVIDER") == true)
@@ -418,60 +408,54 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
   @Test func deadProcess() throws {
     let pid = try deadPID()
-    #expect(Proc.executablePath(pid) == nil)
+    #expect(Proc.exePath(pid) == nil)
     #expect(Proc.arguments(pid) == nil)
     #expect(Proc.parentPID(pid) == nil)
-    #expect(Proc.currentDirectory(pid) == nil)
+    #expect(Proc.cwd(pid) == nil)
     #expect(Proc.code(of: pid) == nil)
-    #expect(Proc.designatedRequirement(pid) == nil)
+    #expect(Proc.requirement(of: pid) == nil)
     #expect(!Proc.satisfies(pid, requirement: "anchor apple"))
   }
 
   @Test func signatures() throws {
-    let dir = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let apple = try Child("/bin/sleep", ["30"])
+    let apple = try Child()
     #expect(Proc.satisfies(apple.pid, requirement: "anchor apple"))
     #expect(!Proc.satisfies(apple.pid, requirement: #"identifier "com.example.nothing""#))
     #expect(!Proc.satisfies(apple.pid, requirement: "not a requirement"))
     #expect(Proc.isValidRequirement("anchor apple"))
     #expect(!Proc.isValidRequirement("(("))
-    let requirement = try #require(Proc.designatedRequirement(apple.pid))
+    let requirement = try #require(Proc.requirement(of: apple.pid))
     #expect(Proc.satisfies(apple.pid, requirement: requirement))
 
     let adHoc = try Child(try adHocSleep(in: dir), ["30"])
-    #expect(Proc.designatedRequirement(adHoc.pid) == nil)
+    #expect(Proc.requirement(of: adHoc.pid) == nil)
   }
 
   @Test func files() throws {
-    let dir = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: dir) }
     #expect(
       posixCode { _ = try Proc.open(dir.appending(path: "missing").path, O_RDONLY) } == .ENOENT)
-    #expect(posixCode { _ = try Proc.openRegularFile(dir.path) } == .EFTYPE)
+    #expect(posixCode { _ = try Proc.openFile(dir.path) } == .EFTYPE)
     let link = dir.appending(path: "link")
     try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/etc/hosts")
-    #expect(posixCode { _ = try Proc.openRegularFile(link.path) } != nil)
+    #expect(posixCode { _ = try Proc.openFile(link.path) } != nil)
     errno = ENOENT
     #expect(Proc.posixError().code == .ENOENT)
   }
 
   @Test func stackOfAPlainProgram() throws {
-    let child = try Child("/bin/sleep", ["30"])
+    let child = try Child()
     let stack = ProgramStack(pid: child.pid)
-    #expect(stack.problem == problemOfTestParent())
+    #expect(stack.problem == parentProblem())
     #expect(stack.parentPID == getpid())
     #expect(stack.programs.map(\.kind) == [.app, .parent])
     #expect(stack.programs[0].path == "/bin/sleep")
   }
 
   @Test func stackOfAScript() throws {
-    let dir = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: dir) }
     try Data("sleep 30; :\n".utf8).write(to: dir.appending(path: "wait.zsh"))
     let child = try Child("/bin/zsh", ["wait.zsh"], cwd: dir)
     let stack = ProgramStack(pid: child.pid)
-    #expect(stack.problem == problemOfTestParent())
+    #expect(stack.problem == parentProblem())
     #expect(stack.programs.map(\.kind) == [.app, .script, .parent])
     #expect(stack.programs[1].path == dir.appending(path: "wait.zsh").path)
 
@@ -486,7 +470,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
       pid_t(try run("/bin/zsh", ["-c", "/bin/sleep 30 >/dev/null 2>&1 & echo $!"])))
     defer { kill(pid, SIGTERM) }
     let deadline = Date() + 5
-    while Date() < deadline, Proc.parentPID(pid) != 1 || Proc.executablePath(pid) != "/bin/sleep" {
+    while Date() < deadline, Proc.parentPID(pid) != 1 || Proc.exePath(pid) != "/bin/sleep" {
       usleep(5_000)
     }
     let stack = ProgramStack(pid: pid)
@@ -503,7 +487,12 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 }
 
-@Suite struct Fingerprints {
+@Suite final class Fingerprints {
+  private let dir: URL
+
+  init() throws { dir = try tempDir() }
+  deinit { try? FileManager.default.removeItem(at: dir) }
+
   @Test func program() {
     let p = Program(kind: "app", path: "/a", hash: "sha256:0123456789abcdef", detail: "x")
     #expect(p.shortHash == "sha256:0123456789ab")
@@ -516,9 +505,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 
   @Test func signedProcesses() throws {
-    let dir = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let apple = try Child("/bin/sleep", ["30"])
+    let apple = try Child()
     let signed = try #require(Fingerprint.ofProcess(apple.pid, kind: "app"))
     #expect(signed.hash.hasPrefix("cdhash:") && signed.path == "/bin/sleep")
     #expect(signed.detail == "com.apple.sleep")
@@ -531,12 +518,10 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 
   @Test func scripts() throws {
-    let dir = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: dir) }
     let file = dir.appending(path: "s.sh")
     let content = Data("echo hi\n".utf8)
     try content.write(to: file)
-    let child = try Child("/bin/sleep", ["30"], cwd: dir)
+    let child = try Child(cwd: dir)
 
     let relative = try #require(Fingerprint.ofScript("s.sh", pid: child.pid))
     #expect(
@@ -549,22 +534,20 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
     let big = dir.appending(path: "big.sh")
     try Data(count: 1024 * 1024 + 1).write(to: big)
-    let later = try Child("/bin/sleep", ["30"])
+    let later = try Child()
     #expect(Fingerprint.ofScript(big.path, pid: later.pid) == nil)
-    #expect(Fingerprint.sha256(ofFile: dir.path, maxSize: 1) == nil)
+    #expect(Fingerprint.sha256(dir.path, max: 1) == nil)
   }
 
   @Test func scriptsChangedAfterLaunch() throws {
-    let dir = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: dir) }
     let fm = FileManager.default
     let file = dir.appending(path: "s.sh")
     try Data("echo hi\n".utf8).write(to: file)
     let link = dir.appending(path: "link.sh")
     try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "s.sh")
-    let child = try Child("/bin/sleep", ["30"])
+    let child = try Child()
     let observed = try #require(Fingerprint.observe(.script(argument: link.path, pid: child.pid)))
-    #expect(observed.program.path == file.path.resolvingSymlinksInPath)
+    #expect(observed.program.path == file.path.realPath)
     #expect(Fingerprint.unchanged([observed]))
 
     // Re-pointing the link after launch: the program may have read another file through it.
@@ -578,35 +561,31 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     // Same content, but written after launch: the program may have run another version.
     try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     #expect(Fingerprint.ofScript(file.path, pid: child.pid) == nil)
-    let relaunched = try Child("/bin/sleep", ["30"])
+    let relaunched = try Child()
     #expect(Fingerprint.ofScript(file.path, pid: relaunched.pid) != nil)
   }
 
   @Test func resolvesLinks() throws {
-    let dir = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: dir) }
     let fm = FileManager.default
-    let real = dir.path.resolvingSymlinksInPath
+    let real = dir.path.realPath
     try fm.createDirectory(at: dir.appending(path: "a/b"), withIntermediateDirectories: true)
     try fm.createSymbolicLink(atPath: dir.appending(path: "up").path, withDestinationPath: "a/b/..")
     try fm.createSymbolicLink(atPath: dir.appending(path: "abs").path, withDestinationPath: real)
     try fm.createSymbolicLink(atPath: dir.appending(path: "loop").path, withDestinationPath: "loop")
     let future = timespec(tv_sec: time(nil) + 60, tv_nsec: 0)
     let past = timespec(tv_sec: 0, tv_nsec: 0)
-    #expect(Proc.resolve(dir.path + "/up/b/./", linksNotChangedAfter: future) == real + "/a/b")
-    #expect(Proc.resolve(dir.path + "/abs/a", linksNotChangedAfter: future) == real + "/a")
-    #expect(Proc.resolve(dir.path + "/loop", linksNotChangedAfter: future) == nil)
-    #expect(Proc.resolve(dir.path + "/missing", linksNotChangedAfter: future) == nil)
-    #expect(Proc.resolve(dir.path + "/up", linksNotChangedAfter: past) == nil)
-    #expect(Proc.resolve(real + "/a", linksNotChangedAfter: past) == real + "/a")
+    #expect(Proc.resolve(dir.path + "/up/b/./", before: future) == real + "/a/b")
+    #expect(Proc.resolve(dir.path + "/abs/a", before: future) == real + "/a")
+    #expect(Proc.resolve(dir.path + "/loop", before: future) == nil)
+    #expect(Proc.resolve(dir.path + "/missing", before: future) == nil)
+    #expect(Proc.resolve(dir.path + "/up", before: past) == nil)
+    #expect(Proc.resolve(real + "/a", before: past) == real + "/a")
   }
 
   @Test func observeAndRecheck() throws {
-    let dir = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: dir) }
     let file = dir.appending(path: "s.sh")
     try Data("one".utf8).write(to: file)
-    let child = try Child("/bin/sleep", ["30"])
+    let child = try Child()
 
     let observed = [
       try #require(Fingerprint.observe(.script(argument: file.path, pid: child.pid))),
@@ -624,7 +603,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
 @Suite struct Files {
   @Test func privateFiles() throws {
-    let dir = try temporaryDirectory()
+    let dir = try tempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let file = dir.appending(path: "sub/data.json")
     #expect(try PrivateFile.read(file) == nil)
@@ -640,7 +619,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 
   @Test func privateFileErrors() throws {
-    let dir = try temporaryDirectory()
+    let dir = try tempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     #expect(posixCode { _ = try PrivateFile.read(dir) } == .EFTYPE)
     #expect(posixCode { _ = try PrivateFile.read(URL(filePath: "/etc/hosts")) } == .EPERM)
@@ -743,16 +722,16 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 @Suite struct Accessibility {
   @Test func secureFields() {
     #expect(AX.isSecureField(role: nil, subrole: kAXSecureTextFieldSubrole))
-    #expect(AX.isSecureField(role: AX.secureTextFieldRole, subrole: nil))
+    #expect(AX.isSecureField(role: AX.secureRole, subrole: nil))
     #expect(!AX.isSecureField(role: kAXTextFieldRole, subrole: nil))
   }
 
   @Test func elementQueries() throws {
-    let child = try Child("/bin/sleep", ["30"])
+    let child = try Child()
     let el = AXUIElementCreateApplication(child.pid)
     #expect(AX.pid(of: el) == child.pid)
     _ = AX.app(of: el)
-    _ = AX.focusedElement()
+    _ = AX.focused()
     _ = AX.isAlive(el)
     // A process without windows has no accessibility attributes.
     #expect(AX.attr(el, kAXFocusedUIElementAttribute) == nil)
@@ -781,12 +760,12 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
   init() throws {
     _ = NSApplication.shared
-    dir = try temporaryDirectory()
+    dir = try tempDir()
     PinVault.file = dir.appending(path: "pin.json")
     VaultGuard.store = MemoryGuardStore()
     RuleStore.shared = RuleStore(file: dir.appending(path: "rules.json"))
     Typer.trustCheck = { _ in false }
-    delegate.focusedElement = { nil }
+    delegate.focused = { nil }
     savedDefaults = Dictionary(
       uniqueKeysWithValues: ["pressReturn", "autoDetect"].map {
         ($0, UserDefaults.standard.object(forKey: $0))
@@ -821,7 +800,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
       trusted: nil)
   }
 
-  private func sessionAndBlob(trusted: [Program] = [], unreadable: Bool = false) throws -> (
+  private func makeSession(trusted: [Program] = [], unreadable: Bool = false) throws -> (
     PinVault.Session, SymmetricKey
   ) {
     let key = SymmetricKey(size: .bits256)
@@ -830,8 +809,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     try VaultGuard.save(.init(vault: blob.id, generation: 0, revokedRules: []))
     return (
       PinVault.Session(
-        trusted: trusted, trustedUnreadable: unreadable, trustKey: key, blob: blob, generation: 0),
-      key
+        trusted: trusted, unreadable: unreadable, trustKey: key, blob: blob, generation: 0), key
     )
   }
 
@@ -892,8 +870,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
       (#"{"version":2,"seKey":"","ephemeral":"","sealed":"","trusted":""}"#, .outdated),
       (#"{"version":3}"#, .outdated),
       (#"{"version":4,"ecKey":"","ephemeral":"","sealed":""}"#, .corrupt),
-      (#"{"version":5}"#, .corrupt),
-      ("[]", .corrupt),
+      (#"{"version":5}"#, .corrupt), ("[]", .corrupt),
     ] {
       try PrivateFile.write(Data(json.utf8), to: PinVault.file)
       #expect(await unlockError() == expected, "\(json)")
@@ -929,8 +906,8 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let kem = try MLKEM1024.PrivateKey()
     func seal() throws -> PinVault.Blob {
       try PinVault.seal(
-        pin, ecKey: Data("ec".utf8), ecPublic: ec.publicKey,
-        kemKey: Data("kem".utf8), kemPublic: kem.publicKey)
+        pin, ecKey: Data("ec".utf8), ecPublic: ec.publicKey, kemKey: Data("kem".utf8),
+        kemPublic: kem.publicKey)
     }
     let blob = try seal()
     let opened = try PinVault.open(blob, ecKey: ec, kemKey: kem)
@@ -967,7 +944,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let a = Program(kind: "app", path: "/a", hash: "1", detail: nil)
     let b = Program(kind: "app", path: "/b", hash: "2", detail: nil)
     let newA = Program(kind: "app", path: "/a", hash: "3", detail: nil)
-    let (session, key) = try sessionAndBlob(trusted: [a, b])
+    let (session, key) = try makeSession(trusted: [a, b])
 
     #expect(session.untrusted([a, b]).isEmpty)
     let pending = session.untrusted([
@@ -985,14 +962,14 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 
   @Test func trustRefusesAChangedVault() throws {
-    var (session, _) = try sessionAndBlob()
+    var (session, _) = try makeSession()
     try PrivateFile.write(JSONEncoder().encode(fakeBlob(ecKey: "other")), to: PinVault.file)
     #expect(throws: PinVault.VaultError.changed) {
       try PinVault.trust([], session: session, knownRules: [])
     }
 
     // The list was saved again since this session was unlocked.
-    (session, _) = try sessionAndBlob()
+    (session, _) = try makeSession()
     try VaultGuard.save(.init(vault: session.blob.id, generation: 5, revokedRules: []))
     #expect(throws: PinVault.VaultError.changed) {
       try PinVault.trust([], session: session, knownRules: [])
@@ -1006,7 +983,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   @Test func onlyTheCurrentCopyOfTheTrustedListCounts() throws {
     let a = Program(kind: "app", path: "/a", hash: "1", detail: nil)
     let b = Program(kind: "app", path: "/b", hash: "2", detail: nil)
-    let (session, key) = try sessionAndBlob()
+    let (session, key) = try makeSession()
     let empty = try storedBlob()
     let fresh = try #require(try VaultGuard.load())
     #expect(PinVault.readTrusted(empty, key: key, guard: fresh) == ([], false))
@@ -1019,7 +996,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(PinVault.readTrusted(empty, key: key, guard: gen1) == ([], true))
 
     let next = PinVault.Session(
-      trusted: [a], trustedUnreadable: false, trustKey: key, blob: session.blob, generation: 1)
+      trusted: [a], unreadable: false, trustKey: key, blob: session.blob, generation: 1)
     try PinVault.trust([b], session: next, knownRules: [])
     let gen2 = try #require(try VaultGuard.load())
     #expect(PinVault.readTrusted(try storedBlob(), key: key, guard: gen2) == ([a, b], false))
@@ -1044,7 +1021,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let forgottenEntry = try #require(forgotten.approval)
     #expect(keptEntry.ruleID == kept.id)
     let a = Program(kind: "app", path: "/a", hash: "1", detail: nil)
-    let (session, key) = try sessionAndBlob()
+    let (session, key) = try makeSession()
     let all = [keptEntry, deletedEntry, forgottenEntry, a]
     try PinVault.trust(all, session: session, knownRules: [])
 
@@ -1059,7 +1036,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     // Saving again drops revoked rules and rules that no longer exist, and clears revocations.
     let b = Program(kind: "app", path: "/b", hash: "2", detail: nil)
     let next = PinVault.Session(
-      trusted: all, trustedUnreadable: false, trustKey: key, blob: session.blob, generation: 1)
+      trusted: all, unreadable: false, trustKey: key, blob: session.blob, generation: 1)
     try PinVault.trust([b], session: next, knownRules: [kept.id, deleted.id])
     #expect(try trustList(try storedBlob(), key: key).programs == [keptEntry, a, b])
     #expect(try VaultGuard.load()?.revokedRules == [])
@@ -1073,7 +1050,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   // MARK: Typing
 
   @Test func typerNeverTypesIntoAnUnfocusedField() throws {
-    let child = try Child("/bin/sleep", ["30"])
+    let child = try Child()
     let el = AXUIElementCreateApplication(child.pid)
     Typer.trustCheck = { $0 }
     #expect(Typer.isTrusted(prompt: true) && !Typer.isTrusted(prompt: false))
@@ -1093,7 +1070,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 
   @Test func focusWaitGivesUp() async throws {
-    let child = try Child("/bin/sleep", ["30"])
+    let child = try Child()
     var result: Bool?
     let wait = FocusWait(on: AXUIElementCreateApplication(child.pid)) { result = $0 }
     await until({ result != nil }, timeout: 5)
@@ -1116,9 +1093,9 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
           program: Program(kind: "app", path: $0.path, hash: "cdhash:1", detail: nil))
       }
     return PromptWatcher.Inspection(
-      pid: 42, role: AX.secureTextFieldRole, subrole: nil, appName: appName,
-      candidates: r.map { [$0] } ?? [], stack: stack, containerRole: kAXSheetRole,
-      textFieldCount: 1, texts: ["Enter the PIN"], match: r, programs: observed)
+      pid: 42, role: AX.secureRole, subrole: nil, appName: appName,
+      candidates: r.map { [$0] } ?? [], stack: stack, containerRole: kAXSheetRole, fieldCount: 1,
+      texts: ["Enter the PIN"], match: r, programs: observed)
   }
 
   @Test func inspectionStages() throws {
@@ -1128,11 +1105,11 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(info.placed == [r] && info.recognized == [r])
     #expect(info.rule == r && info.isPinPrompt && info.source == 42)
 
-    let child = try Child("/bin/sleep", ["30"])
+    let child = try Child()
     let withParent = PromptWatcher.Inspection(
-      pid: child.pid, role: nil, subrole: kAXSecureTextFieldSubrole, appName: "",
-      candidates: [r], stack: ProgramStack(pid: child.pid), containerRole: kAXSheetRole,
-      textFieldCount: 1, match: r, programs: [])
+      pid: child.pid, role: nil, subrole: kAXSecureTextFieldSubrole, appName: "", candidates: [r],
+      stack: ProgramStack(pid: child.pid), containerRole: kAXSheetRole, fieldCount: 1, match: r,
+      programs: [])
     #expect(withParent.rule == nil && withParent.source == child.pid)
 
     info.texts = ["Other"]
@@ -1142,12 +1119,12 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     info.inWebContent = true
     info.containerRole = kAXSheetRole
     #expect(info.placed.isEmpty)
-    info.textFieldCount = 2
+    info.fieldCount = 2
     #expect(!info.scanOK && info.rule == nil && info.source == 42)
   }
 
   @Test func inspectChecksTheProgramFirst() throws {
-    let child = try Child("/bin/sleep", ["30"])
+    let child = try Child()
     let el = AXUIElementCreateApplication(child.pid)
     #expect(PromptWatcher.inspect(AXUIElementCreateApplication(getpid())) == nil)
     #expect(PromptWatcher.inspect(el, stopEarly: true) == nil)
@@ -1176,7 +1153,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     w.stop()
     w.stop()
 
-    let child = try Child("/bin/sleep", ["30"])
+    let child = try Child()
     let el = AXUIElementCreateApplication(child.pid)
     w.markHandled(el)
     w.markHandled(el)
@@ -1188,7 +1165,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
     // A rule for the program in front makes the watcher follow its focus.
     let front = try #require(NSWorkspace.shared.frontmostApplication?.processIdentifier)
-    let path = try #require(Proc.executablePath(front))
+    let path = try #require(Proc.exePath(front))
     try RuleStore.shared.save(rule(stack: [Entry(kind: .app, path: path, requirement: nil)]))
     w.start()
     w.fallbackTick()
@@ -1469,7 +1446,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     // Quitting clears the clipboard only if it still holds the PIN.
     delegate.applicationWillTerminate(Notification(name: .init("test")))
     let before = NSPasteboard.general.changeCount
-    delegate.clipboardPINChangeCount = before - 1
+    delegate.clipCount = before - 1
     delegate.applicationWillTerminate(Notification(name: .init("test")))
     #expect(NSPasteboard.general.changeCount == before)
   }
@@ -1498,7 +1475,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let approval = try #require(r.approval)
 
     // Nothing to approve without a rule, or when everything is trusted.
-    var (session, _) = try sessionAndBlob(trusted: [approval, a])
+    var (session, _) = try makeSession(trusted: [approval, a])
     #expect(delegate.approve(inspection(nil), session: session) == .declined)
     #expect(delegate.approve(prompt(r, programs: [a]), session: session) == .trusted)
 
@@ -1507,7 +1484,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(titles.last == "Trust this program with your PIN?")
     #expect(alerts.last?.informativeText.contains("CHANGED") == true)
 
-    (session, _) = try sessionAndBlob(trusted: [approval])
+    (session, _) = try makeSession(trusted: [approval])
     answers = [.alertFirstButtonReturn]
     var r2 = r
     r2.text = "Changed"
@@ -1515,19 +1492,19 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
       Entry(kind: .app, path: "/a", requirement: nil),
       Entry(kind: .parent, path: "/b", requirement: nil),
     ])
-    (session, _) = try sessionAndBlob(trusted: [try #require(pair.approval)])
+    (session, _) = try makeSession(trusted: [try #require(pair.approval)])
     let twoPrograms = prompt(pair, programs: [a, b])
     _ = delegate.approve(twoPrograms, session: session)
     #expect(titles.last == "Trust these programs with your PIN?")
 
-    (session, _) = try sessionAndBlob(trusted: [approval, a], unreadable: true)
+    (session, _) = try makeSession(trusted: [approval, a], unreadable: true)
     answers = [.alertFirstButtonReturn]
     _ = delegate.approve(prompt(r2, programs: [a]), session: session)
     #expect(titles.last == "Trust this rule with your PIN?")
     #expect(alerts.last?.informativeText.contains("could not be read") == true)
     #expect(alerts.last?.informativeText.contains("CHANGED since you approved it") == true)
 
-    (session, _) = try sessionAndBlob()
+    (session, _) = try makeSession()
     answers = [.alertSecondButtonReturn]
     #expect(delegate.approve(prompt(r, programs: [a]), session: session) == .approved)
     #expect(titles.last == "Trust this rule and its programs with your PIN?")
@@ -1542,7 +1519,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 
   @Test func unlockAndTypeGuards() async throws {
-    let child = try Child("/bin/sleep", ["30"])
+    let child = try Child()
     let target = AXUIElementCreateApplication(child.pid)
     let r = rule(stack: [Entry(kind: .app, path: "/a", requirement: nil)])
     let a = Program(kind: "app", path: "/a", hash: "cdhash:1", detail: nil)
@@ -1564,7 +1541,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     await until { !self.delegate.busy }
 
     // The approval is declined.
-    let (session, _) = try sessionAndBlob()
+    let (session, _) = try makeSession()
     delegate.unlockPIN = { _ in (Array("1234".utf8), session) }
     answers = [.alertFirstButtonReturn]
     delegate.unlockAndType(info, target: target, reactivate: false)
@@ -1573,12 +1550,12 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 
   @Test func fillingWaitsForFocus() async throws {
-    let child = try Child("/bin/sleep", ["30"])
+    let child = try Child()
     let target = AXUIElementCreateApplication(child.pid)
     let r = rule(stack: [Entry(kind: .app, path: "/a", requirement: nil)])
     let a = Program(kind: "app", path: "/a", hash: "cdhash:1", detail: nil)
     let info = prompt(r, programs: [a])
-    let (session, _) = try sessionAndBlob(trusted: [try #require(r.approval), a])
+    let (session, _) = try makeSession(trusted: [try #require(r.approval), a])
     Typer.trustCheck = { _ in true }
     delegate.unlockPIN = { _ in (Array("1234".utf8), session) }
 
@@ -1598,8 +1575,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   }
 }
 
-@MainActor
-struct TruncationTests {
+@MainActor struct TruncationTests {
   @Test func shortTextIsKept() {
     #expect(AppDelegate.truncated("sudo", to: 10) == "sudo")
     #expect(AppDelegate.truncated("0123456789", to: 10) == "0123456789")
