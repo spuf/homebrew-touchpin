@@ -1412,6 +1412,22 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(keys["1"]?.code == 18 && keys["0"]?.code == 29)
   }
 
+  @Test func alertsHaveOneWidth() {
+    var widths: [CGFloat] = []
+    edit = { alert in
+      alert.layout()
+      widths.append(alert.window.frame.width)
+    }
+    answers = Array(repeating: .alertSecondButtonReturn, count: 6)
+    delegate.showAlert("Short", "Text")
+    delegate.showAlert("Long", String(repeating: "A long line of text. ", count: 60))
+    _ = delegate.confirm("Remove the stored PIN?", "Text", action: "Remove")
+    delegate.setPIN()
+    delegate.showRule(rule(name: "Rule", text: "PIN"))
+    delegate.showRule(rule(name: "Rule", text: "PIN"), seenTexts: ["PIN"])
+    #expect(widths == Array(repeating: 520, count: 6))
+  }
+
   @Test func setPIN() async throws {
     var fields: [NSSecureTextField] = []
     edit = { alert in

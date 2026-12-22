@@ -1514,8 +1514,6 @@ extension FieldRule {
   private let rule: FieldRule
   private let seenTexts: [String]
 
-  private static let fieldWidth: CGFloat = 340
-
   /// `seenTexts` come from the rule's dialog; empty when editing.
   init(_ rule: FieldRule, seenTexts: [String]) {
     self.rule = rule
@@ -1531,21 +1529,28 @@ extension FieldRule {
     stack.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
     stack.textColor = .secondaryLabelColor
     stack.lineBreakMode = .byCharWrapping
-    stack.preferredMaxLayoutWidth = Self.fieldWidth
 
-    func label(_ text: String) -> NSTextField { NSTextField(labelWithString: text) }
+    let labels = ["Name:", "Programs:", "Dialog text (regex):"].map {
+      NSTextField(labelWithString: $0)
+    }
+    let spacing: CGFloat = 8
+    let labelWidth = labels.map { $0.fittingSize.width.rounded(.up) }.max()!
+    let fieldWidth = AppDelegate.alertContentWidth - labelWidth - spacing
+    stack.preferredMaxLayoutWidth = fieldWidth
+
     let grid = NSGridView(views: [
-      [label("Name:"), nameField],
-      [label("Programs:"), stack],
-      [label("Dialog text (regex):"), textField],
+      [labels[0], nameField],
+      [labels[1], stack],
+      [labels[2], textField],
     ])
-    grid.rowSpacing = 8
-    grid.columnSpacing = 8
+    grid.rowSpacing = spacing
+    grid.columnSpacing = spacing
     grid.rowAlignment = .firstBaseline
     grid.column(at: 0).xPlacement = .trailing
-    grid.column(at: 1).width = Self.fieldWidth
+    grid.column(at: 0).width = labelWidth
+    grid.column(at: 1).width = fieldWidth
     for field in [nameField, textField] {
-      field.widthAnchor.constraint(equalToConstant: Self.fieldWidth).isActive = true
+      field.widthAnchor.constraint(equalToConstant: fieldWidth).isActive = true
     }
     grid.frame.size = grid.fittingSize
     view = grid
@@ -1577,6 +1582,10 @@ extension FieldRule {
 }
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+  /// Every alert has an accessory view this wide, so all are 520 points wide,
+  /// like the system's alerts with long text.
+  static let alertContentWidth: CGFloat = 488
+
   var statusItem: NSStatusItem!
   let watcher = PromptWatcher()
   /// Variable only for tests, like `unlockPIN` and `focused`.
@@ -2101,11 +2110,12 @@ extension FieldRule {
 
   @objc func setPIN() {
     guard !busy else { return }
-    let first = NSSecureTextField(frame: NSRect(x: 0, y: 30, width: 240, height: 24))
-    let second = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+    let width = Self.alertContentWidth
+    let first = NSSecureTextField(frame: NSRect(x: 0, y: 30, width: width, height: 24))
+    let second = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: width, height: 24))
     first.placeholderString = "PIN"
     second.placeholderString = "Repeat PIN"
-    let box = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 54))
+    let box = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 54))
     box.addSubview(first)
     box.addSubview(second)
 
@@ -2183,6 +2193,8 @@ extension FieldRule {
     a.messageText = title
     a.informativeText = text
     for b in buttons { a.addButton(withTitle: b) }
+    a.accessoryView = NSView(
+      frame: NSRect(x: 0, y: 0, width: Self.alertContentWidth, height: 0))
     NSApp.activate(ignoringOtherApps: true)
     return a
   }
