@@ -1260,6 +1260,9 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(items.first { $0.title == "Auto-detect" }?.subtitle == "No rules yet")
     let rules = try #require(items.first { $0.title == "Rules" }?.submenu)
     #expect(rules.items.first?.title == "No rules yet")
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    #expect(items.last?.title == "Quit")
+    #expect(items.last?.subtitle == version.map { "TouchPIN v\($0)" })
 
     Typer.trustCheck = { _ in true }
     try Data().write(to: PinVault.file)

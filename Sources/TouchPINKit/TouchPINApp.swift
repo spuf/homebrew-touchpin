@@ -1675,10 +1675,12 @@ extension FieldRule {
     let set = PinVault.isSet
     let usable = set && !busy
     let count = RuleStore.shared.active.count
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     let rules = item("Rules", nil, symbol: "list.bullet")
     rules.submenu = rulesMenu()
     let quit = item(
-      "Quit", #selector(NSApplication.terminate(_:)), symbol: "xmark.circle", key: "q")
+      "Quit", #selector(NSApplication.terminate(_:)), symbol: "xmark.circle",
+      subtitle: version.map { "TouchPIN v\($0)" }, key: "q")
     quit.target = NSApp
     menu.items = [
       statusRow(),
