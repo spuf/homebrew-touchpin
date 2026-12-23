@@ -32,10 +32,13 @@ private func rule(
 
 private final class MemoryGuardStore: GuardStore, @unchecked Sendable {
   private let lock = NSLock()
-  private var data: Data?
-  func load() throws -> Data? { lock.withLock { data } }
-  func save(_ data: Data) throws { lock.withLock { self.data = data } }
-  func delete() throws { lock.withLock { data = nil } }
+  private var items: [String: Data] = [:]
+  var ids: Set<String> { lock.withLock { Set(items.keys) } }
+  func load(_ id: String) throws -> Data? { lock.withLock { items[id] } }
+  func save(_ data: Data, as id: String) throws { lock.withLock { items[id] = data } }
+  func erase(except id: String?) throws {
+    lock.withLock { items = items.filter { $0.key == id } }
+  }
 }
 
 private func live(_ entries: [(Entry.Kind, String)]) -> ProgramStack {
@@ -770,13 +773,14 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
   private var answers: [NSApplication.ModalResponse] = []
   private var edit: ((NSAlert) -> Void)?
   private let delegate = AppDelegate()
+  private let keychain = MemoryGuardStore()
   private let savedDefaults: [String: Any?]
 
   init() throws {
     _ = NSApplication.shared
     dir = try tempDir()
     PinVault.file = dir.appending(path: "pin.json")
-    VaultGuard.store = MemoryGuardStore()
+    VaultGuard.store = keychain
     RuleStore.shared = RuleStore(file: dir.appending(path: "rules.json"))
     Typer.trustCheck = { _ in false }
     Typer.allAppsCheck = { Typer.trustCheck($0) }
@@ -806,26 +810,28 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
 
   // MARK: Vault
 
-  private func fakeBlob(ecKey: String = "ec", ephemeral: String = "eph", sealed: String = "sealed")
-    -> PinVault.Blob
-  {
+  private func fakeBlob(sealed: String = "sealed", trusted: [Program] = []) -> PinVault.Blob {
     PinVault.Blob(
-      version: 5, ecKey: Data(ecKey.utf8), ephemeral: Data(ephemeral.utf8),
-      kemKey: Data("kem".utf8), kemCiphertext: Data("ct".utf8), sealed: Data(sealed.utf8),
-      trusted: nil)
+      ephemeral: Data("eph".utf8), kemCiphertext: Data("ct".utf8), sealed: Data(sealed.utf8),
+      trusted: trusted)
   }
 
-  private func makeSession(trusted: [Program] = [], unreadable: Bool = false) throws -> (
-    PinVault.Session, SymmetricKey
-  ) {
-    let key = SymmetricKey(size: .bits256)
-    let blob = fakeBlob()
+  private func record(_ blob: PinVault.Blob) throws -> VaultGuard.Record {
+    .init(approvals: try blob.approvals(), ecKey: Data("ec".utf8), kemKey: Data("kem".utf8))
+  }
+
+  private func writeFile(_ blob: PinVault.Blob) throws {
     try PrivateFile.write(JSONEncoder().encode(blob), to: PinVault.file)
-    try VaultGuard.save(.init(vault: blob.id, generation: 0, revokedRules: []))
-    return (
-      PinVault.Session(
-        trusted: trusted, unreadable: unreadable, trustKey: key, blob: blob, generation: 0), key
-    )
+  }
+
+  private func makeSession(trusted: [Program] = [], unreadable: Bool = false) throws
+    -> PinVault.Session
+  {
+    let blob = fakeBlob(trusted: trusted)
+    let record = try record(blob)
+    try writeFile(blob)
+    try keychain.save(record.data, as: blob.id)
+    return .init(trusted: trusted, unreadable: unreadable, blob: blob, record: record)
   }
 
   private func storedBlob() throws -> PinVault.Blob {
@@ -833,21 +839,12 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
       PinVault.Blob.self, from: try #require(try PrivateFile.read(PinVault.file)))
   }
 
-  private func trustList(_ blob: PinVault.Blob, key: SymmetricKey) throws -> PinVault.TrustList {
-    let json = try AES.GCM.open(
-      AES.GCM.SealedBox(combined: try #require(blob.trusted)), using: key)
-    return try JSONDecoder().decode(PinVault.TrustList.self, from: json)
-  }
-
-  private func bytes(_ key: SymmetricKey) -> Data { key.withUnsafeBytes { Data($0) } }
-
   @Test func vaultErrorsAndLength() {
     let all: [PinVault.VaultError] = [
-      .noSecureEnclave, .notSet, .corrupt, .accessControl, .changed, .invalidLength, .outdated,
-      .replaced,
+      .noSecureEnclave, .notSet, .corrupt, .accessControl, .changed, .invalidLength, .replaced,
     ]
     for e in all { #expect(e.errorDescription?.isEmpty == false) }
-    for e in [PinVault.VaultError.corrupt, .outdated, .replaced] {
+    for e in [PinVault.VaultError.corrupt, .replaced] {
       #expect(e.recoverySuggestion == "Set the PIN again.")
     }
     #expect(PinVault.VaultError.notSet.recoverySuggestion == nil)
@@ -878,56 +875,69 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(await unlockError() == .corrupt)
     try PinVault.remove()
 
-    // Older formats need the PIN set again; unknown or incomplete ones are unreadable.
-    for (json, expected) in [
-      (#"{"version":1,"seKey":"","ephemeral":"","sealed":""}"#, PinVault.VaultError.outdated),
-      (#"{"version":2,"seKey":"","ephemeral":"","sealed":"","trusted":""}"#, .outdated),
-      (#"{"version":3}"#, .outdated),
-      (#"{"version":4}"#, .outdated),
-      (#"{"version":5,"ecKey":"","ephemeral":"","sealed":""}"#, .corrupt),
-      (#"{"version":6}"#, .corrupt), ("[]", .corrupt),
+    // Older formats, too.
+    for json in [
+      #"{"version":5,"ecKey":"","ephemeral":"","kemKey":"","kemCiphertext":"","sealed":""}"#,
+      "{}", "[]", "",
     ] {
       try PrivateFile.write(Data(json.utf8), to: PinVault.file)
-      #expect(await unlockError() == expected, "\(json)")
+      #expect(await unlockError() == .corrupt, "\(json)")
     }
 
-    // A vault the rollback guard doesn't know is refused before asking for Touch ID.
-    let blob = fakeBlob()
-    try PrivateFile.write(JSONEncoder().encode(blob), to: PinVault.file)
+    // Without its keychain item, a vault is refused before asking for Touch ID.
+    let session = try makeSession()
+    #expect(try PinVault.load().record == session.record)
+    try writeFile(fakeBlob(sealed: "older"))
     #expect(await unlockError() == .replaced)
-    try VaultGuard.save(.init(vault: fakeBlob(sealed: "older").id, generation: 0, revokedRules: []))
-    #expect(await unlockError() == .replaced)
-    try VaultGuard.store.save(Data("{".utf8))
-    #expect(await unlockError() == .replaced)
-    try VaultGuard.save(.init(vault: blob.id, generation: 0, revokedRules: []))
-    #expect(try PinVault.loadChecked().guard.vault == blob.id)
+    try writeFile(session.blob)
+    for bad in [Data(), Data(count: 1), Data(count: 34), session.record.data.prefix(36)] {
+      try keychain.save(bad, as: session.blob.id)
+      #expect(await unlockError() == .replaced)
+    }
 
     try PinVault.remove()
-    #expect(try !PinVault.isSet && VaultGuard.load() == nil)
+    #expect(!PinVault.isSet && keychain.ids.isEmpty)
   }
 
   @Test(.enabled(if: canStorePIN)) func storesInTheSecureEnclave() throws {
+    try keychain.save(Data(), as: "older")
     try PinVault.store(pin: "123456")
     let blob = try storedBlob()
-    #expect(blob.version == 5 && blob.trusted == nil && !blob.sealed.isEmpty)
     #expect(blob.ephemeral.count == 65 && blob.kemCiphertext.count == 1568)
-    #expect(!blob.sealed.contains(Data("123456".utf8)))
-    #expect(try VaultGuard.load() == .init(vault: blob.id, generation: 0, revokedRules: []))
+    #expect(blob.sealed.count == 80 && blob.trusted.isEmpty)
+    #expect(keychain.ids == [blob.id])
+    let session = try PinVault.load()
+    #expect(!session.unreadable)
+    // The keys are usable only from the keychain item.
+    _ = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: session.record.ecKey)
+    _ = try SecureEnclave.MLKEM1024.PrivateKey(dataRepresentation: session.record.kemKey)
+
+    try PinVault.store(pin: "123456")
+    #expect(try storedBlob().id != blob.id && keychain.ids == [storedBlob().id])
+  }
+
+  @Test func paddingHidesTheLength() throws {
+    let ec = P256.KeyAgreement.PrivateKey()
+    let kem = try MLKEM1024.PrivateKey()
+    for count in [1, 4, 63] {
+      let pin = Data(repeating: 0, count: count)
+      let blob = try PinVault.seal(pin, ecPublic: ec.publicKey, kemPublic: kem.publicKey)
+      #expect(blob.sealed.count == 80)
+      #expect(try PinVault.open(blob, ecKey: ec, kemKey: kem) == pin)
+    }
+    #expect(throws: PinVault.VaultError.invalidLength) { try PinVault.pad(Data(count: 64)) }
+    for bad in [Data(), Data(count: 64), Data([1, 2]), Data([64]) + Data(count: 63)] {
+      #expect(throws: PinVault.VaultError.corrupt) { try PinVault.unpad(bad) }
+    }
   }
 
   @Test func onlyBothKeysOpenAnUnchangedVault() throws {
     let pin = Data("123456".utf8)
     let ec = P256.KeyAgreement.PrivateKey()
     let kem = try MLKEM1024.PrivateKey()
-    func seal() throws -> PinVault.Blob {
-      try PinVault.seal(
-        pin, ecKey: Data("ec".utf8), ecPublic: ec.publicKey, kemKey: Data("kem".utf8),
-        kemPublic: kem.publicKey)
-    }
-    let blob = try seal()
-    let opened = try PinVault.open(blob, ecKey: ec, kemKey: kem)
-    #expect(opened.pin == pin && bytes(opened.trustKey).count == 32)
-    #expect(try PinVault.open(blob, ecKey: ec, kemKey: kem).trustKey == opened.trustKey)
+    let blob = try PinVault.seal(pin, ecPublic: ec.publicKey, kemPublic: kem.publicKey)
+    let other = try PinVault.seal(pin, ecPublic: ec.publicKey, kemPublic: kem.publicKey)
+    #expect(try PinVault.open(blob, ecKey: ec, kemKey: kem) == pin)
 
     #expect(throws: (any Error).self) {
       try PinVault.open(blob, ecKey: P256.KeyAgreement.PrivateKey(), kemKey: kem)
@@ -935,31 +945,24 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(throws: (any Error).self) {
       try PinVault.open(blob, ecKey: ec, kemKey: MLKEM1024.PrivateKey())
     }
-    let other = try seal()
-    #expect(try PinVault.open(other, ecKey: ec, kemKey: kem).trustKey != opened.trustKey)
-    for field in ["ecKey", "ephemeral", "kemKey", "kemCiphertext", "sealed"] {
-      var json = try #require(
-        try JSONSerialization.jsonObject(with: JSONEncoder().encode(blob)) as? [String: Any])
-      let swapped = try #require(
-        try JSONSerialization.jsonObject(with: JSONEncoder().encode(other)) as? [String: Any])
-      json[field] = field.hasSuffix("Key") ? "AAAA" : swapped[field]
-      let changed = try JSONDecoder().decode(
-        PinVault.Blob.self, from: JSONSerialization.data(withJSONObject: json))
-      #expect(throws: (any Error).self, "\(field)") {
-        try PinVault.open(changed, ecKey: ec, kemKey: kem)
-      }
+    for changed in [
+      PinVault.Blob(
+        ephemeral: other.ephemeral, kemCiphertext: blob.kemCiphertext, sealed: blob.sealed),
+      PinVault.Blob(
+        ephemeral: blob.ephemeral, kemCiphertext: other.kemCiphertext, sealed: blob.sealed),
+      PinVault.Blob(
+        ephemeral: blob.ephemeral, kemCiphertext: blob.kemCiphertext, sealed: other.sealed),
+    ] {
+      #expect(changed.id != blob.id)
+      #expect(throws: (any Error).self) { try PinVault.open(changed, ecKey: ec, kemKey: kem) }
     }
-    // Fields are length-prefixed, so moving bytes from one to the next changes the header.
-    #expect(
-      fakeBlob(ecKey: "ab", ephemeral: "c").header != fakeBlob(ecKey: "a", ephemeral: "bc").header)
-    #expect(blob.id != fakeBlob().id && blob.id.count == 64)
   }
 
   @Test func trustAddsAndReplacesPrograms() throws {
     let a = Program(kind: "app", path: "/a", hash: "1", detail: nil)
     let b = Program(kind: "app", path: "/b", hash: "2", detail: nil)
     let newA = Program(kind: "app", path: "/a", hash: "3", detail: nil)
-    let (session, key) = try makeSession(trusted: [a, b])
+    let session = try makeSession(trusted: [a, b])
 
     #expect(session.untrusted([a, b]).isEmpty)
     let pending = session.untrusted([
@@ -969,62 +972,56 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(pending[0].previous == a && pending[1].previous == nil)
 
     try PinVault.trust([newA], session: session, knownRules: [])
-    let blob = try storedBlob()
-    #expect(blob.version == 5 && blob.id == session.blob.id)
-    let list = try trustList(blob, key: key)
-    #expect(list.generation == 1 && list.programs == [b, newA])
-    #expect(try VaultGuard.load() == .init(vault: blob.id, generation: 1, revokedRules: []))
+    let saved = try PinVault.load()
+    #expect(saved.trusted == [b, newA] && !saved.unreadable)
+    #expect(saved.blob.id == session.blob.id && saved.record.ecKey == session.record.ecKey)
   }
 
   @Test func trustRefusesAChangedVault() throws {
-    var (session, _) = try makeSession()
-    try PrivateFile.write(JSONEncoder().encode(fakeBlob(ecKey: "other")), to: PinVault.file)
-    #expect(throws: PinVault.VaultError.changed) {
-      try PinVault.trust([], session: session, knownRules: [])
+    func refuses(_ session: PinVault.Session) {
+      #expect(throws: PinVault.VaultError.changed) {
+        try PinVault.trust([], session: session, knownRules: [])
+      }
     }
+    let session = try makeSession()
+    try writeFile(fakeBlob(sealed: "other"))
+    refuses(session)
 
-    // The list was saved again since this session was unlocked.
-    (session, _) = try makeSession()
-    try VaultGuard.save(.init(vault: session.blob.id, generation: 5, revokedRules: []))
-    #expect(throws: PinVault.VaultError.changed) {
-      try PinVault.trust([], session: session, knownRules: [])
-    }
-    try VaultGuard.delete()
-    #expect(throws: PinVault.VaultError.changed) {
-      try PinVault.trust([], session: session, knownRules: [])
-    }
+    // The approvals were saved again since this session was unlocked.
+    let a = Program(kind: "app", path: "/a", hash: "1", detail: nil)
+    _ = try makeSession(trusted: [a])
+    refuses(session)
+    try writeFile(session.blob)
+    refuses(session)
+    try keychain.erase(except: nil)
+    refuses(session)
   }
 
-  @Test func onlyTheCurrentCopyOfTheTrustedListCounts() throws {
+  @Test func onlyTheCurrentApprovalsCount() throws {
     let a = Program(kind: "app", path: "/a", hash: "1", detail: nil)
     let b = Program(kind: "app", path: "/b", hash: "2", detail: nil)
-    let (session, key) = try makeSession()
-    let empty = try storedBlob()
-    let fresh = try #require(try VaultGuard.load())
-    #expect(PinVault.readTrusted(empty, key: key, guard: fresh) == ([], false))
-
-    try PinVault.trust([a], session: session, knownRules: [])
+    let empty = try makeSession().blob
+    try PinVault.trust([a], session: PinVault.load(), knownRules: [])
     let first = try storedBlob()
-    let gen1 = try #require(try VaultGuard.load())
-    #expect(PinVault.readTrusted(first, key: key, guard: gen1) == ([a], false))
-    // Restoring the copy from before the list existed.
-    #expect(PinVault.readTrusted(empty, key: key, guard: gen1) == ([], true))
+    try PinVault.trust([b], session: PinVault.load(), knownRules: [])
+    #expect(try PinVault.load().trusted == [a, b])
 
-    let next = PinVault.Session(
-      trusted: [a], unreadable: false, trustKey: key, blob: session.blob, generation: 1)
-    try PinVault.trust([b], session: next, knownRules: [])
-    let gen2 = try #require(try VaultGuard.load())
-    #expect(PinVault.readTrusted(try storedBlob(), key: key, guard: gen2) == ([a, b], false))
-    // Restoring an older copy of the list.
-    #expect(PinVault.readTrusted(first, key: key, guard: gen2) == ([], true))
-    // A wrong key, such as another vault's.
-    #expect(
-      PinVault.readTrusted(first, key: SymmetricKey(size: .bits256), guard: gen1) == ([], true))
+    // Restoring older approvals, or adding some to the file.
+    var forged = try storedBlob()
+    forged.trusted.append(Program(kind: "app", path: "/c", hash: "3", detail: nil))
+    for blob in [empty, first, forged] {
+      try writeFile(blob)
+      let session = try PinVault.load()
+      #expect(session.trusted.isEmpty && session.unreadable)
+    }
+    // Approving again starts over.
+    try PinVault.trust([b], session: PinVault.load(), knownRules: [])
+    #expect(try PinVault.load().trusted == [b])
   }
 
   @Test func deletedRulesLoseTheirApproval() throws {
-    try VaultGuard.revoke(UUID())
-    #expect(try VaultGuard.load() == nil)
+    try PinVault.revoke(UUID())
+    #expect(keychain.ids.isEmpty)
 
     let kept = rule(name: "Kept")
     let deleted = rule(name: "Deleted")
@@ -1034,30 +1031,46 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let forgottenEntry = try #require(forgotten.approval)
     #expect(keptEntry.ruleID == kept.id)
     let a = Program(kind: "app", path: "/a", hash: "1", detail: nil)
-    let (session, key) = try makeSession()
-    let all = [keptEntry, deletedEntry, forgottenEntry, a]
-    try PinVault.trust(all, session: session, knownRules: [])
+    _ = try makeSession(trusted: [keptEntry, deletedEntry, forgottenEntry, a])
 
-    try VaultGuard.revoke(deleted.id)
-    try VaultGuard.revoke(deleted.id)
-    let record = try #require(try VaultGuard.load())
-    #expect(record.generation == 1 && record.revokedRules == [deleted.id])
-    #expect(
-      PinVault.readTrusted(try storedBlob(), key: key, guard: record)
-        == ([keptEntry, forgottenEntry, a], false))
+    try PinVault.revoke(deleted.id)
+    try PinVault.revoke(deleted.id)
+    #expect(try PinVault.load().trusted == [keptEntry, forgottenEntry, a])
+    let file = try #require(try PrivateFile.read(PinVault.file))
+    #expect(!String(decoding: file, as: UTF8.self).contains(deleted.id.uuidString))
 
-    // Saving again drops revoked rules and rules that no longer exist, and clears revocations.
+    // Saving again drops rules that no longer exist.
     let b = Program(kind: "app", path: "/b", hash: "2", detail: nil)
-    let next = PinVault.Session(
-      trusted: all, unreadable: false, trustKey: key, blob: session.blob, generation: 1)
-    try PinVault.trust([b], session: next, knownRules: [kept.id, deleted.id])
-    #expect(try trustList(try storedBlob(), key: key).programs == [keptEntry, a, b])
-    #expect(try VaultGuard.load()?.revokedRules == [])
+    try PinVault.trust([b], session: PinVault.load(), knownRules: [kept.id])
+    #expect(try PinVault.load().trusted == [keptEntry, a, b])
 
     // Deleting a rule through the store revokes it.
     try RuleStore.shared.save(kept)
     try RuleStore.shared.delete(kept.id)
-    #expect(try VaultGuard.load()?.revokedRules == [kept.id])
+    #expect(try PinVault.load().trusted == [a, b])
+  }
+
+  @Test func deletingARuleNeverRevivesApprovals() throws {
+    let deleted = rule()
+    let entry = try #require(deleted.approval)
+    let approved = fakeBlob(trusted: [entry])
+
+    // The right file, an older or another copy, an unreadable or no file while the rule is
+    // deleted. Then the right one comes back.
+    let encoder = JSONEncoder()
+    let swaps: [Data?] = [
+      try encoder.encode(approved), try encoder.encode(fakeBlob()),
+      try encoder.encode(fakeBlob(sealed: "other")), Data("{".utf8), nil,
+    ]
+    for swap in swaps {
+      _ = try makeSession(trusted: [entry])
+      try FileManager.default.removeItem(at: PinVault.file)
+      if let swap { try PrivateFile.write(swap, to: PinVault.file) }
+      try PinVault.revoke(deleted.id)
+      try writeFile(approved)
+      let trusted = (try? PinVault.load())?.trusted ?? []
+      #expect(trusted.isEmpty)
+    }
   }
 
   // MARK: Typing
@@ -1546,7 +1559,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let approval = try #require(r.approval)
 
     // Nothing to approve without a rule, or when everything is trusted.
-    var (session, _) = try makeSession(trusted: [approval, a])
+    var session = try makeSession(trusted: [approval, a])
     #expect(delegate.approve(inspection(nil), session: session) == .declined)
     #expect(delegate.approve(prompt(r, programs: [a]), session: session) == .trusted)
 
@@ -1555,7 +1568,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     #expect(titles.last == "Trust this program with your PIN?")
     #expect(alerts.last?.informativeText.contains("CHANGED") == true)
 
-    (session, _) = try makeSession(trusted: [approval])
+    session = try makeSession(trusted: [approval])
     answers = [.alertFirstButtonReturn]
     var r2 = r
     r2.text = "Changed"
@@ -1563,19 +1576,19 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
       Entry(kind: .app, path: "/a", requirement: nil),
       Entry(kind: .parent, path: "/b", requirement: nil),
     ])
-    (session, _) = try makeSession(trusted: [try #require(pair.approval)])
+    session = try makeSession(trusted: [try #require(pair.approval)])
     let twoPrograms = prompt(pair, programs: [a, b])
     _ = delegate.approve(twoPrograms, session: session)
     #expect(titles.last == "Trust these programs with your PIN?")
 
-    (session, _) = try makeSession(trusted: [approval, a], unreadable: true)
+    session = try makeSession(trusted: [approval, a], unreadable: true)
     answers = [.alertFirstButtonReturn]
     _ = delegate.approve(prompt(r2, programs: [a]), session: session)
     #expect(titles.last == "Trust this rule with your PIN?")
     #expect(alerts.last?.informativeText.contains("could not be read") == true)
     #expect(alerts.last?.informativeText.contains("CHANGED since you approved it") == true)
 
-    (session, _) = try makeSession()
+    session = try makeSession()
     answers = [.alertSecondButtonReturn]
     #expect(delegate.approve(prompt(r, programs: [a]), session: session) == .approved)
     #expect(titles.last == "Trust this rule and its programs with your PIN?")
@@ -1612,7 +1625,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     await until { !self.delegate.busy }
 
     // The approval is declined.
-    let (session, _) = try makeSession()
+    let session = try makeSession()
     delegate.unlockPIN = { _ in (Array("1234".utf8), session) }
     answers = [.alertFirstButtonReturn]
     delegate.unlockAndType(info, target: target, reactivate: false)
@@ -1626,7 +1639,7 @@ private func posixCode(_ body: () throws -> Void) -> POSIXErrorCode? {
     let r = rule(stack: [Entry(kind: .app, path: "/a", requirement: nil)])
     let a = Program(kind: "app", path: "/a", hash: "cdhash:1", detail: nil)
     let info = prompt(r, programs: [a])
-    let (session, _) = try makeSession(trusted: [try #require(r.approval), a])
+    let session = try makeSession(trusted: [try #require(r.approval), a])
     Typer.trustCheck = { _ in true }
     delegate.unlockPIN = { _ in (Array("1234".utf8), session) }
 

@@ -65,8 +65,10 @@ The field must be a password field, outside web pages, and the only text field i
 ## Security
 
 - No dependencies, no network code.
-- The PIN is encrypted with [HPKE](https://www.rfc-editor.org/rfc/rfc9180) (P-256, AES-256-GCM) and a post-quantum ML-KEM-1024 pre-shared key. Both private keys stay in the Secure Enclave and need Touch ID, with no password fallback.
-- It is stored in `pin.json` (mode 600); a keychain item detects restored older copies.
+- The PIN is padded to hide its length and encrypted with [HPKE](https://www.rfc-editor.org/rfc/rfc9180) (P-256, AES-256-GCM) and a pre-shared key from post-quantum ML-KEM-1024. The result is in `pin.json` (mode 600).
+- Both private keys are in a keychain item only TouchPIN can read. They work only in this Mac's Secure Enclave, after Touch ID, with no password fallback.
+- `pin.json` also lists approved rules and programs. A hash in the keychain item detects older or edited approvals.
+- Changing or removing the PIN erases the keys. If an earlier version of the app created the item, macOS leaves an empty one named TouchPIN.
 - New or changed rules and programs fill nothing until you approve them with Touch ID and *Trust and Fill*. Changing the PIN resets approvals; deleting a rule revokes its approval.
 - Programs are recognized by code signature hash, unsigned programs and scripts by file SHA-256. Files changed after the program started aren't filled.
 - Programs started with variables that load other code (`DYLD_*`, `PYTHONPATH`, `NODE_OPTIONS`, …) aren't filled. macOS hides these for its own programs (`/bin/zsh`, `osascript`, `/usr/bin/ssh`), so shell startup variables can't be checked there.
