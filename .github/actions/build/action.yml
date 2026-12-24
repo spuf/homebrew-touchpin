@@ -1,21 +1,14 @@
 name: Build
-description: Test and build TouchPIN.app with the newest Xcode 27.
+description: Test and build TouchPIN.app.
 inputs:
   version:
-    description: MARKETING_VERSION (optional)
-    default: ""
-  build-number:
-    description: CURRENT_PROJECT_VERSION (optional)
-    default: ""
+    description: App version (optional)
 runs:
   using: composite
   steps:
     - name: Select Xcode
       shell: bash
-      run: |
-        sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
-        xcodebuild -version
-        swift --version
+      run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
 
     - name: Test
       shell: bash
@@ -25,9 +18,6 @@ runs:
       shell: bash
       env:
         VERSION: ${{ inputs.version }}
-        BUILD_NUMBER: ${{ inputs.build-number }}
       run: |
-        xcodebuild -project TouchPIN.xcodeproj -scheme TouchPIN -configuration Release \
-          -derivedDataPath build/DerivedData \
-          ${VERSION:+MARKETING_VERSION="$VERSION"} \
-          ${BUILD_NUMBER:+CURRENT_PROJECT_VERSION="$BUILD_NUMBER"} build
+        xcodebuild -scheme TouchPIN -configuration Release -derivedDataPath build/DerivedData \
+          CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" ${VERSION:+MARKETING_VERSION="$VERSION"} build
