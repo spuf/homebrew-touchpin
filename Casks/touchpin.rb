@@ -1,6 +1,6 @@
 cask "touchpin" do
-  version "1.2.0"
-  sha256 "5e38481d5b834c5de36c3ff76418ccad3d50e8875ef795ac9a8fe7ae4c3f7e76"
+  version "1.3.0"
+  sha256 "77f06f76b33cd8d66002769bbda0979760dcf32a3e29c13dd43e4c57deb8485f"
 
   url "https://github.com/spuf/homebrew-touchpin/releases/download/v#{version}/TouchPIN-#{version}.zip"
   name "TouchPIN"
